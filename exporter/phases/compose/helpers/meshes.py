@@ -15,7 +15,8 @@ try:
     from .....shared.Constants.gx import (
         GX_VA_POS, GX_VA_NRM, GX_VA_CLR0, GX_VA_CLR1,
         GX_VA_TEX0, GX_VA_PNMTXIDX,
-        GX_INDEX16, GX_DIRECT, GX_F32, GX_RGBA8,
+        GX_INDEX8, GX_INDEX16, GX_DIRECT,
+        GX_U8, GX_S8, GX_U16, GX_S16, GX_F32, GX_RGBA8,
         GX_POS_XYZ, GX_NRM_XYZ, GX_TEX_ST,
         GX_DRAW_TRIANGLES, GX_DRAW_QUADS, GX_DRAW_TRIANGLE_STRIP,
     )
@@ -38,7 +39,8 @@ except (ImportError, SystemError):
     from shared.Constants.gx import (
         GX_VA_POS, GX_VA_NRM, GX_VA_CLR0, GX_VA_CLR1,
         GX_VA_TEX0, GX_VA_PNMTXIDX,
-        GX_INDEX16, GX_DIRECT, GX_F32, GX_RGBA8,
+        GX_INDEX8, GX_INDEX16, GX_DIRECT,
+        GX_U8, GX_S8, GX_U16, GX_S16, GX_F32, GX_RGBA8,
         GX_POS_XYZ, GX_NRM_XYZ, GX_TEX_ST,
         GX_DRAW_TRIANGLES, GX_DRAW_QUADS, GX_DRAW_TRIANGLE_STRIP,
     )
@@ -294,19 +296,80 @@ def _build_pobj(ir_mesh, joints, bones, bone_name_to_index, logger):
                 tuple(world_inv @ Vector(v)) for v in ir_mesh.vertices
             ]
 
+    # Envelope normals follow the same bind/world split as envelope
+    # positions, but use inverse-transpose matrices. Import describe has
+    # already moved them into the deformed world frame for Blender; reverse
+    # that here before writing the DAT normal stream.
+    export_normals = ir_mesh.normals
+    source_normals = getattr(ir_mesh, 'source_normals', None)
+    loop_count = sum(len(face) for face in ir_mesh.faces)
+    can_reuse_exact_source_normals = (
+        source_normals and len(source_normals) == loop_count
+    )
+    if can_reuse_exact_source_normals:
+        # source_normals are defined as exact DAT bind/local vectors. Direct
+        # node/IR round-trips can therefore reuse them for any skin type.
+        # Blender round-trips also carry this channel while the source-normal
+        # fingerprint proves geometry and skinning state are still pristine;
+        # edited meshes arrive with source_normals=None and take the appropriate
+        # rigid/envelope inverse-transform path below.
+        export_normals = source_normals
+    elif is_envelope and ir_mesh.normals and bones:
+        export_normals = _undeform_normals(
+            ir_mesh.normals, ir_mesh.faces, envelope_map,
+            bones, bone_name_to_index, ir_mesh.parent_bone_index)
+    elif (bw
+          and bw.type in (SkinType.SINGLE_BONE, SkinType.RIGID)
+          and ir_mesh.normals
+          and bones):
+        bone_idx = ir_mesh.parent_bone_index
+        if bone_idx < len(bones) and bones[bone_idx].world_matrix:
+            export_normals = _undeform_rigid_normals(
+                ir_mesh.normals, bones[bone_idx].world_matrix)
+
 
     # Vertices are already in GC units — the pre-scale pass in compose_scene
     # converted the whole IRScene from meters to GC units once up front.
-    pos_data, pos_buffer = _encode_float3_buffer(export_vertices)
-    pos_desc = _make_vertex_desc(GX_VA_POS, GX_POS_XYZ, GX_F32, stride=12)
+    # Preserve an imported DAT's compact GX packing (typically S16 fixed
+    # point in Chibi-Robo) when the edited values still fit it.
+    pos_fmt = _source_vertex_format(ir_mesh, GX_VA_POS)
+    pos_encoded = _encode_source_numeric_buffer(
+        export_vertices, pos_fmt, expected_components=3)
+    if pos_encoded is not None:
+        pos_data, pos_buffer = pos_encoded
+        pos_desc = _make_vertex_desc_from_source(
+            GX_VA_POS, pos_fmt, len(pos_data),
+            GX_POS_XYZ, GX_F32, 12)
+    else:
+        if pos_fmt is not None:
+            logger.warning(
+                "      pobj '%s': edited positions no longer fit source GX "
+                "format; falling back to F32", ir_mesh.name)
+        pos_data, pos_buffer = _encode_float3_buffer(export_vertices)
+        pos_desc = _make_vertex_desc(GX_VA_POS, GX_POS_XYZ, GX_F32, stride=12)
     pos_desc.raw_vertex_data = pos_buffer
     vertex_descs.append(pos_desc)
     vertex_buffers.append(pos_data)
 
-    # Normals — per-loop, need to de-duplicate into indexed buffer
-    if ir_mesh.normals:
-        nrm_verts, nrm_indices, nrm_buffer = _encode_indexed_float3(ir_mesh.normals)
-        nrm_desc = _make_vertex_desc(GX_VA_NRM, GX_NRM_XYZ, GX_F32, stride=12)
+    # Normals — per-loop, need to de-duplicate into indexed buffer. Preserve
+    # Chibi-Robo's compact S8 fixed-point normals when possible; this matters
+    # for both file size and reflection-coordinate generation.
+    if export_normals:
+        nrm_fmt = _source_vertex_format(ir_mesh, GX_VA_NRM)
+        nrm_encoded = _encode_indexed_source_numeric(
+            export_normals, nrm_fmt, expected_components=3)
+        if nrm_encoded is not None:
+            nrm_verts, nrm_indices, nrm_buffer = nrm_encoded
+            nrm_desc = _make_vertex_desc_from_source(
+                GX_VA_NRM, nrm_fmt, len(nrm_verts),
+                GX_NRM_XYZ, GX_F32, 12)
+        else:
+            if nrm_fmt is not None:
+                logger.warning(
+                    "      pobj '%s': edited normals no longer fit source GX "
+                    "format; falling back to F32", ir_mesh.name)
+            nrm_verts, nrm_indices, nrm_buffer = _encode_indexed_float3(export_normals)
+            nrm_desc = _make_vertex_desc(GX_VA_NRM, GX_NRM_XYZ, GX_F32, stride=12)
         nrm_desc.raw_vertex_data = nrm_buffer
         vertex_descs.append(nrm_desc)
         vertex_buffers.append(('normals', nrm_verts, nrm_indices))
@@ -316,40 +379,68 @@ def _build_pobj(ir_mesh, joints, bones, bone_name_to_index, logger):
     # (V goes down). Flip V when encoding to GX vertex buffers.
     for uv_i, uv_layer in enumerate(ir_mesh.uv_layers):
         flipped_uvs = [(u, 1.0 - v) for u, v in uv_layer.uvs]
-        uv_verts, uv_indices, uv_buffer = _encode_indexed_float2(flipped_uvs)
-        uv_desc = _make_vertex_desc(GX_VA_TEX0 + uv_i, GX_TEX_ST, GX_F32, stride=8)
+        uv_attr = GX_VA_TEX0 + uv_i
+        uv_fmt = _source_vertex_format(ir_mesh, uv_attr)
+        uv_encoded = _encode_indexed_source_numeric(
+            flipped_uvs, uv_fmt, expected_components=2)
+        if uv_encoded is not None:
+            uv_verts, uv_indices, uv_buffer = uv_encoded
+            uv_desc = _make_vertex_desc_from_source(
+                uv_attr, uv_fmt, len(uv_verts),
+                GX_TEX_ST, GX_F32, 8)
+        else:
+            if uv_fmt is not None:
+                logger.warning(
+                    "      pobj '%s': edited UV%d no longer fits source GX "
+                    "format; falling back to F32", ir_mesh.name, uv_i)
+            uv_verts, uv_indices, uv_buffer = _encode_indexed_float2(flipped_uvs)
+            uv_desc = _make_vertex_desc(
+                uv_attr, GX_TEX_ST, GX_F32, stride=8)
         uv_desc.raw_vertex_data = uv_buffer
         vertex_descs.append(uv_desc)
         vertex_buffers.append(('uv', uv_verts, uv_indices))
 
-    # Color layers — only include if colors actually vary per vertex.
-    # Uniform color layers (all identical values) are material-level defaults
-    # that should not be encoded as vertex attributes.
+    # Color layers. Newly-authored uniform Blender color attributes can be
+    # omitted as material-level defaults, but an imported DAT's CLR0/CLR1
+    # descriptor is authoritative even when every corner has the same color.
+    # Chibi-Robo's Bird model contains two such constant-color PObjects; the
+    # old exporter dropped their CLR0 attributes and turned pink/red parts
+    # black on round-trip.
     for color_layer in ir_mesh.color_layers:
         # Skip alpha-only layers (alpha is part of RGBA in the color layer)
         if 'alpha_' in color_layer.name:
             continue
-        # Skip uniform color layers (no per-vertex variation)
-        if color_layer.colors and all(c == color_layer.colors[0] for c in color_layer.colors):
-            continue
         clr_attr = GX_VA_CLR0 if 'color_0' in color_layer.name else GX_VA_CLR1
+        source_fmt = _source_vertex_format(ir_mesh, clr_attr)
+        is_uniform = (
+            color_layer.colors
+            and all(c == color_layer.colors[0] for c in color_layer.colors)
+        )
+        if is_uniform and source_fmt is None:
+            continue
+
         clr_verts, clr_indices, clr_buffer = _encode_indexed_rgba(color_layer.colors)
-        clr_desc = _make_vertex_desc(clr_attr, 0, GX_RGBA8, stride=4)
-        clr_desc.attribute_type = GX_INDEX16
-        clr_desc.component_count = 0  # GX_CLR_RGBA
+        if source_fmt is not None:
+            clr_desc = _make_vertex_desc_from_source(
+                clr_attr, source_fmt, len(clr_verts),
+                0, GX_RGBA8, 4)
+        else:
+            clr_desc = _make_vertex_desc(clr_attr, 0, GX_RGBA8, stride=4)
+            clr_desc.attribute_type = GX_INDEX16
+            clr_desc.component_count = 0  # GX_CLR_RGBA
         clr_desc.raw_vertex_data = clr_buffer
         vertex_descs.append(clr_desc)
         vertex_buffers.append(('color', clr_verts, clr_indices))
 
-    # HSDLib parity: normals and vertex colors are mutually exclusive per
-    # PObject on GameCube. No shipped game PObject in the corpus carries
-    # both. Until we implement per-attribute PObject splitting, warn so
-    # the user can decide whether to strip one attribute in the source.
-    attrs = {d.attribute for d in vertex_descs}
-    if GX_VA_NRM in attrs and (GX_VA_CLR0 in attrs or GX_VA_CLR1 in attrs):
-        logger.warning("      pobj '%s': carries both NRM and CLR — no shipped "
-                       "game PObjects do this; one attribute will likely be "
-                       "ignored at render time", ir_mesh.name)
+    # GX consumes vertex fields in canonical attribute order (matrix indices,
+    # POS, NRM/NBT, CLR0/1, TEX0..7), regardless of the order in which
+    # GXSetVtxDesc() calls are made. Keep our descriptor/buffer arrays in that
+    # same order so the bytes written to each display-list vertex record match
+    # what the hardware expects. This matters for Chibi-Robo's NRM+CLR0+TEX0
+    # PObjects: building UVs before colors would otherwise write TEX0 before
+    # CLR0 even though GX decodes CLR0 first.
+    vertex_descs, vertex_buffers = _sort_vertex_attributes(
+        vertex_descs, vertex_buffers)
 
     # Determine cull flags (shared across all split PObjects)
     cull_flags = POBJ_CULLBACK
@@ -403,6 +494,22 @@ def _build_pobj(ir_mesh, joints, bones, bone_name_to_index, logger):
                  skin_type, pobj.flags)
 
     return [pobj]
+
+
+def _sort_vertex_attributes(vertex_descs, vertex_buffers):
+    """Return descriptor/buffer lists in canonical GX attribute order.
+
+    GX vertex data has a fixed field order determined by attribute number.
+    The HSD descriptor array may be walked in any order to configure VCD/VAT
+    state, but display-list records themselves must still follow GX order.
+    """
+    if len(vertex_descs) != len(vertex_buffers):
+        raise ValueError("vertex descriptor/buffer arrays are out of sync")
+    pairs = sorted(
+        zip(vertex_descs, vertex_buffers),
+        key=lambda pair: int(pair[0].attribute),
+    )
+    return [p[0] for p in pairs], [p[1] for p in pairs]
 
 
 def _make_pobj_node(vertex_descs, raw_dl, cull_flags):
@@ -481,6 +588,53 @@ def _build_split_pobjs(ir_mesh, envelope_map, vertex_descs, vertex_buffers,
 # Envelope (WEIGHTED skinning) helpers
 # ---------------------------------------------------------------------------
 
+def _export_envelope_deform_matrices(
+        envelope_map, bones, bone_name_to_index, parent_bone_index):
+    """Rebuild the forward envelope matrices implied by the stored weights.
+
+    This is the exporter-side mirror of importer describe's
+    _compute_envelope_deform_matrices(). Positions invert these matrices;
+    normals invert the importer's inverse-transpose normal matrix, which is
+    simply the transpose of the forward deformation matrix.
+    """
+    try:
+        from .....shared.Constants.hsd import JOBJ_SKELETON_ROOT
+    except (ImportError, SystemError):
+        from shared.Constants.hsd import JOBJ_SKELETON_ROOT
+
+    env_combos = envelope_map['envelopes']
+    coord = _envelope_coord_system(
+        parent_bone_index, bones, JOBJ_SKELETON_ROOT)
+
+    deform = []
+    for weight_list in env_combos:
+        # Runtime short-circuit in _modelParseLoadEnvelopeMatrix: when an
+        # envelope has a single bone at weight >= 1.0 AND the mesh has no
+        # coord matrix (parented to SKELETON_ROOT), the per-envelope matrix
+        # is just joint.matrix — the IBM is omitted.
+        if (coord is None
+                and len(weight_list) == 1
+                and abs(weight_list[0][1] - 1.0) < 1e-6):
+            bone_idx = bone_name_to_index.get(weight_list[0][0], 0)
+            matrix = Matrix(bones[bone_idx].world_matrix)
+        else:
+            matrix = Matrix([[0] * 4 for _ in range(4)])
+            for bone_name, weight in weight_list:
+                bone_idx = bone_name_to_index.get(bone_name, 0)
+                bone = bones[bone_idx]
+                bone_world = Matrix(bone.world_matrix)
+                bone_ibm = _get_invbind_matrix(bone_idx, bones)
+                contrib = bone_world @ bone_ibm
+                for i in range(4):
+                    for j in range(4):
+                        matrix[i][j] += weight * contrib[i][j]
+            if coord:
+                matrix = matrix @ coord
+        deform.append(matrix)
+
+    return deform
+
+
 def _undeform_vertices(vertices, envelope_map, bones, bone_name_to_index,
                        parent_bone_index, logger):
     """Reverse the envelope deformation applied by the describe phase.
@@ -496,54 +650,18 @@ def _undeform_vertices(vertices, envelope_map, bones, bone_name_to_index,
     the runtime re-deforms them with the stored envelope and they land at
     the wrong world position.
     """
-    try:
-        from .....shared.Constants.hsd import JOBJ_SKELETON_ROOT
-    except (ImportError, SystemError):
-        from shared.Constants.hsd import JOBJ_SKELETON_ROOT
-
     vertex_to_env = envelope_map['vertex_to_env']
-    env_combos = envelope_map['envelopes']
+    deform = _export_envelope_deform_matrices(
+        envelope_map, bones, bone_name_to_index, parent_bone_index)
 
-    # Compute envelope coordinate system (mirrors describe phase)
-    coord = _envelope_coord_system(parent_bone_index, bones, JOBJ_SKELETON_ROOT)
-
-    # Compute inverse deformation matrix per envelope
     inv_deform = []
-    for weight_list in env_combos:
-        # Runtime short-circuit in _modelParseLoadEnvelopeMatrix: when an
-        # envelope has a single bone at weight >= 1.0 AND the mesh has no
-        # coord matrix (parented to SKELETON_ROOT), the per-envelope
-        # matrix is just joint.matrix — the IBM is omitted. Mirror that
-        # here, otherwise vertices weighted entirely to one bone end up
-        # offset by the IBM factor the runtime never applied.
-        if (coord is None
-                and len(weight_list) == 1
-                and abs(weight_list[0][1] - 1.0) < 1e-6):
-            bone_idx = bone_name_to_index.get(weight_list[0][0], 0)
-            matrix = Matrix(bones[bone_idx].world_matrix)
-        else:
-            zero = [[0] * 4 for _ in range(4)]
-            matrix = Matrix(zero)
-
-            for bone_name, weight in weight_list:
-                bone_idx = bone_name_to_index.get(bone_name, 0)
-                bone = bones[bone_idx]
-                bone_world = Matrix(bone.world_matrix)
-                bone_ibm = _get_invbind_matrix(bone_idx, bones)
-                contrib = bone_world @ bone_ibm
-                for i in range(4):
-                    for j in range(4):
-                        matrix[i][j] += weight * contrib[i][j]
-
-            if coord:
-                matrix = matrix @ coord
-
+    for matrix in deform:
         try:
             inv_deform.append(matrix.inverted())
         except (ValueError, ZeroDivisionError):
-            inv_deform.append(Matrix([[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]))
+            inv_deform.append(
+                Matrix([[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]))
 
-    # Apply inverse deformation to each vertex
     result = list(vertices)
     for vertex_idx, env_idx in vertex_to_env.items():
         if vertex_idx < len(result) and env_idx < len(inv_deform):
@@ -553,6 +671,60 @@ def _undeform_vertices(vertices, envelope_map, bones, bone_name_to_index,
 
     return result
 
+
+def _undeform_normals(normals, faces, envelope_map, bones,
+                      bone_name_to_index, parent_bone_index):
+    """Move deformed per-loop normals back into HSD bind/local space.
+
+    Import applies N = inverse(M)^T to each DAT normal, where M is that
+    vertex envelope's forward deformation matrix. Therefore export reverses
+    the operation with inverse(N) = M^T. Normals are directions, so only the
+    3x3 linear part participates and the result is normalized.
+    """
+    vertex_to_env = envelope_map['vertex_to_env']
+    deform = _export_envelope_deform_matrices(
+        envelope_map, bones, bone_name_to_index, parent_bone_index)
+
+    reverse_normal = []
+    for matrix in deform:
+        nm = matrix.to_3x3().transposed()
+        reverse_normal.append(nm.to_4x4())
+
+    result = list(normals)
+    loop_idx = 0
+    for face in faces:
+        for vertex_idx in face:
+            if loop_idx >= len(result):
+                return result
+            env_idx = vertex_to_env.get(vertex_idx)
+            if env_idx is not None and env_idx < len(reverse_normal):
+                restored = (
+                    reverse_normal[env_idx] @ Vector(result[loop_idx])
+                ).normalized()
+                result[loop_idx] = (
+                    restored[0], restored[1], restored[2])
+            loop_idx += 1
+
+    return result
+
+
+
+def _undeform_rigid_normals(normals, world_matrix):
+    """Move edited rigid normals from owner-JOBJ world space back to local.
+
+    Import uses inverse(M)^T to move local normals into world space. The
+    inverse of that normal transform is M^T. Translation never participates.
+    Untouched exact source normals bypass this helper because they are already
+    local and retain their original fixed-point magnitudes.
+    """
+    reverse_normal = Matrix(world_matrix).to_3x3().transposed().to_4x4()
+    result = []
+    for normal in normals:
+        restored = reverse_normal @ Vector(normal)
+        if restored.length > 0:
+            restored.normalize()
+        result.append(tuple(restored))
+    return result
 
 def _get_invbind_matrix(bone_index, bones):
     """Walk up the bone hierarchy to find the nearest inverse bind matrix."""
@@ -713,6 +885,154 @@ def _make_vertex_desc(attribute, component_count, component_type, stride):
     v.component_count = component_count
     v.component_type = component_type
     v.component_frac = 0
+    v.stride = stride
+    v.base_pointer = _alloc_base_pointer()
+    v.raw_vertex_data = b''
+    return v
+
+
+_NUMERIC_COMPONENT_TYPES = {
+    GX_U8: ('uchar', 0, 255, 1),
+    GX_S8: ('char', -128, 127, 1),
+    GX_U16: ('ushort', 0, 65535, 2),
+    GX_S16: ('short', -32768, 32767, 2),
+    GX_F32: ('float', None, None, 4),
+}
+
+
+def _source_vertex_format(ir_mesh, attribute):
+    """Return preserved source GX descriptor metadata for one attribute."""
+    for fmt in getattr(ir_mesh, 'source_vertex_formats', None) or []:
+        try:
+            if int(fmt.get('attribute')) == attribute:
+                return fmt
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return None
+
+
+def _numeric_format_info(fmt, expected_components):
+    """Validate a preserved numeric GX descriptor for re-use.
+
+    Returns (pack_type, lo, hi, component_size, component_frac) or None.
+    Only tightly-packed indexed numeric buffers are reused; unusual layouts
+    safely fall back to the generic F32 writer.
+    """
+    if not isinstance(fmt, dict):
+        return None
+    try:
+        attr_type = int(fmt.get('attribute_type'))
+        comp_type = int(fmt.get('component_type'))
+        frac = int(fmt.get('component_frac', 0))
+        stride = int(fmt.get('stride'))
+    except (TypeError, ValueError):
+        return None
+    if attr_type not in (GX_INDEX8, GX_INDEX16):
+        return None
+    info = _NUMERIC_COMPONENT_TYPES.get(comp_type)
+    if info is None:
+        return None
+    pack_type, lo, hi, size = info
+    if stride != size * expected_components:
+        return None
+    if comp_type == GX_F32 and frac != 0:
+        return None
+    if not (0 <= frac <= 31):
+        return None
+    return pack_type, lo, hi, size, frac
+
+
+def _quantize_numeric_tuple(value, info, expected_components):
+    pack_type, lo, hi, _size, frac = info
+    vals = tuple(float(value[i]) for i in range(expected_components))
+    if pack_type == 'float':
+        return vals
+    scale = 1 << frac
+    out = []
+    for v in vals:
+        q = int(round(v * scale))
+        if q < lo or q > hi:
+            return None
+        out.append(q)
+    return tuple(out)
+
+
+def _pack_quantized_tuple(values, pack_type):
+    return pack_many(pack_type, *values)
+
+
+def _encode_source_numeric_buffer(values, fmt, expected_components):
+    """Encode a position-style array using preserved GX numeric packing."""
+    info = _numeric_format_info(fmt, expected_components)
+    if info is None:
+        return None
+    pack_type = info[0]
+    quantized = []
+    buf = bytearray()
+    for value in values:
+        q = _quantize_numeric_tuple(value, info, expected_components)
+        if q is None:
+            return None
+        quantized.append(value)
+        buf.extend(_pack_quantized_tuple(q, pack_type))
+    return quantized, bytes(buf)
+
+
+def _encode_indexed_source_numeric(per_loop_data, fmt, expected_components):
+    """Deduplicate + encode loop data on the source GX quantization grid."""
+    info = _numeric_format_info(fmt, expected_components)
+    if info is None:
+        return None
+    pack_type = info[0]
+    unique_values = []
+    unique_quantized = []
+    index_map = {}
+    indices = []
+    for value in per_loop_data:
+        q = _quantize_numeric_tuple(value, info, expected_components)
+        if q is None:
+            return None
+        if q not in index_map:
+            index_map[q] = len(unique_values)
+            unique_values.append(value)
+            unique_quantized.append(q)
+        indices.append(index_map[q])
+
+    # INDEX8 cannot address more than 256 unique entries. Promote only the
+    # display-list index width; keep the source component packing itself.
+    buf = bytearray()
+    for q in unique_quantized:
+        buf.extend(_pack_quantized_tuple(q, pack_type))
+    return unique_values, indices, bytes(buf)
+
+
+def _make_vertex_desc_from_source(attribute, fmt, element_count,
+                                  fallback_count, fallback_type, fallback_stride):
+    """Build a descriptor from source metadata, promoting INDEX8 if needed."""
+    if not isinstance(fmt, dict):
+        return _make_vertex_desc(
+            attribute, fallback_count, fallback_type, fallback_stride)
+    try:
+        attr_type = int(fmt.get('attribute_type'))
+        component_count = int(fmt.get('component_count'))
+        component_type = int(fmt.get('component_type'))
+        component_frac = int(fmt.get('component_frac', 0))
+        stride = int(fmt.get('stride'))
+    except (TypeError, ValueError):
+        return _make_vertex_desc(
+            attribute, fallback_count, fallback_type, fallback_stride)
+
+    if attr_type == GX_INDEX8 and element_count > 256:
+        attr_type = GX_INDEX16
+    elif attr_type not in (GX_INDEX8, GX_INDEX16):
+        attr_type = GX_INDEX16
+
+    v = Vertex(address=None, blender_obj=None)
+    v.attribute = attribute
+    v.attribute_type = attr_type
+    v.component_count = component_count
+    v.component_type = component_type
+    v.component_frac = component_frac
     v.stride = stride
     v.base_pointer = _alloc_base_pointer()
     v.raw_vertex_data = b''
@@ -1071,6 +1391,16 @@ def _group_faces_for_display_list(faces):
     return blocks
 
 
+def _pack_display_index(desc, index):
+    """Encode a GX indexed-attribute reference at the descriptor's width."""
+    if desc.attribute_type == GX_INDEX8:
+        if not (0 <= index <= 0xFF):
+            raise ValueError(
+                "GX_INDEX8 descriptor cannot address vertex index %d" % index)
+        return pack('uchar', index)
+    return pack('ushort', index)
+
+
 def _dl_vertex_bytes(pos_index, loop_index, vertex_descs, vertex_buffers):
     """The display-list byte record for one vertex (one index per descriptor).
 
@@ -1093,7 +1423,7 @@ def _dl_vertex_bytes(pos_index, loop_index, vertex_descs, vertex_buffers):
                 f"splitting (should have been handled by _build_split_pobjs)")
             rec.append(env_idx * 3)
         elif desc.attribute == GX_VA_POS:
-            rec.extend(pack('ushort', pos_index))
+            rec.extend(_pack_display_index(desc, pos_index))
         elif isinstance(vbuf, tuple) and len(vbuf) == 3:
             # Per-loop attribute (normals, UVs, colors)
             _, _, per_loop_indices = vbuf
@@ -1101,9 +1431,9 @@ def _dl_vertex_bytes(pos_index, loop_index, vertex_descs, vertex_buffers):
                 idx = per_loop_indices[loop_index]
             else:
                 idx = 0
-            rec.extend(pack('ushort', idx))
+            rec.extend(_pack_display_index(desc, idx))
         else:
-            rec.extend(pack('ushort', pos_index))
+            rec.extend(_pack_display_index(desc, pos_index))
     return bytes(rec)
 
 

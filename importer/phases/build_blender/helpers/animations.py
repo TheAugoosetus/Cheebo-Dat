@@ -7,14 +7,18 @@ keyframe F-curves per frame, hands the whole chain's SRT to ``bake_frame``,
 and writes the resulting shear-free loc/rot/scale basis back as F-curves.
 """
 import math
+import json
+import base64
 import bpy
 from mathutils import Matrix, Vector
 
 try:
     from .....shared.helpers.logger import StubLogger
+    from .....shared.helpers.blender_fingerprint import pose_action_fingerprint
     from ...plan.helpers.animations import bake_frame, compute_bake_plan
 except (ImportError, SystemError):
     from shared.helpers.logger import StubLogger
+    from shared.helpers.blender_fingerprint import pose_action_fingerprint
     from importer.phases.plan.helpers.animations import bake_frame, compute_bake_plan
 
 
@@ -61,8 +65,23 @@ def build_bone_animations(br_actions, armature, options, bake_skeleton,
         armature.animation_data.action = action
         armature.animation_data.action_slot = armature_slot
 
-        _bake_action(br_action.bone_tracks, action, max_frame, bake_skeleton,
-                     logger, armature)
+        preserve_only = (
+            options.get("game") == "CHIBI_ROBO"
+            and options.get("chibi_animation_mode", "EDITABLE") == "PRESERVE"
+            and _can_preserve_source_animation(br_action)
+        )
+
+        if preserve_only:
+            logger.info(
+                "  Action '%s': preserving original HSD bone animation "
+                "without editable pose bake", br_action.name)
+            action["dat_hsd_animation_preserve_only"] = True
+        else:
+            _bake_action(
+                br_action.bone_tracks, action, max_frame, bake_skeleton,
+                logger, armature,
+                per_action_scale=(options.get("game") == "CHIBI_ROBO"),
+            )
 
         mat_fcurve_count = _build_material_tracks(
             br_action, action, material_lookup, mat_slot_indices, max_frame,
@@ -70,13 +89,77 @@ def build_bone_animations(br_actions, armature, options, bake_skeleton,
         )
 
         action.slots.active = armature_slot
+        if br_action.source_channel_masks:
+            action["dat_hsd_channel_masks"] = json.dumps(
+                br_action.source_channel_masks, separators=(',', ':'))
+        if br_action.source_hsd_animation:
+            action["dat_hsd_source_animation"] = _encode_source_hsd_animation(
+                br_action.source_hsd_animation)
+            action["dat_hsd_source_pose_fingerprint"] = pose_action_fingerprint(action)
         actions.append(action)
-        logger.info("  Action '%s': %d bone fcurves, %d material fcurves",
-                    action.name, len(action.fcurves), mat_fcurve_count)
+        logger.info(
+            "  Action '%s': %d bone/material-visible fcurves, %d material fcurves%s",
+            action.name, len(action.fcurves), mat_fcurve_count,
+            " [source-preserved]" if preserve_only else "")
 
         bpy.ops.object.mode_set(mode='OBJECT')
 
     return actions, mat_slot_indices
+
+
+def _encode_source_hsd_animation(snapshot):
+    """Encode the raw-byte animation snapshot into a Blender ID-property string."""
+    out = {
+        "bones": [],
+        "loop": bool(snapshot.get("loop", False)),
+    }
+    for entry in snapshot.get("bones", []):
+        if entry is None:
+            out["bones"].append(None)
+            continue
+        encoded_entry = {
+            "aj_flags": int(entry.get("aj_flags", 0)),
+            "animation": None,
+        }
+        anim = entry.get("animation")
+        if anim is not None:
+            encoded_entry["animation"] = {
+                "flags": int(anim.get("flags", 0)),
+                "end_frame": float(anim.get("end_frame", 0.0)),
+                "has_joint_target": bool(anim.get("has_joint_target", False)),
+                "frames": [
+                    {
+                        "type": int(frame.get("type", 0)),
+                        "start_frame": float(frame.get("start_frame", 0.0)),
+                        "frac_value": int(frame.get("frac_value", 0)),
+                        "frac_slope": int(frame.get("frac_slope", 0)),
+                        "raw_ad": base64.b64encode(
+                            bytes(frame.get("raw_ad", b""))).decode("ascii"),
+                    }
+                    for frame in anim.get("frames", [])
+                ],
+            }
+        out["bones"].append(encoded_entry)
+    return json.dumps(out, separators=(',', ':'))
+
+
+def _can_preserve_source_animation(br_action):
+    """True when the original HSD bone animation can be emitted verbatim.
+
+    Animation.joint targets need an explicit source-Joint mapping that the
+    preservation layer does not carry yet, so those actions remain on the
+    editable/rebuilt path even when Preserve Only is selected.
+    """
+    source = getattr(br_action, "source_hsd_animation", None)
+    if not isinstance(source, dict):
+        return False
+    for entry in source.get("bones", []):
+        if not isinstance(entry, dict):
+            continue
+        anim = entry.get("animation")
+        if isinstance(anim, dict) and anim.get("has_joint_target"):
+            return False
+    return True
 
 
 def reset_pose(armature):
@@ -105,7 +188,8 @@ _LOC_INDICES = (4, 5, 6)
 _SCL_INDICES = (7, 8, 9)
 
 
-def _bake_action(bone_tracks, action, max_frame, bake_skeleton, logger, armature):
+def _bake_action(bone_tracks, action, max_frame, bake_skeleton, logger, armature,
+                 per_action_scale=False):
     """Bake one action into final loc/rot/scale fcurves.
 
     Every posed bone goes through one mechanism: Plan (``bake_frame``) composes
@@ -150,9 +234,24 @@ def _bake_action(bone_tracks, action, max_frame, bake_skeleton, logger, armature
 
     global_end = max(end_by_bone.values())
 
-    bake_indices, levels = compute_bake_plan(bake_skeleton, set(raw_by_bone))
+    scale_animated = {
+        track.bone_index for track in pose_tracks
+        if any(track.scale)
+    }
+    bake_indices, levels = compute_bake_plan(
+        bake_skeleton,
+        set(raw_by_bone),
+        scale_animated_indices=scale_animated,
+        per_action_scale=per_action_scale,
+    )
     bake_indices = [i for i in bake_indices if i not in path_indices]
-    levels = [[i for i in lvl if i not in path_indices] for lvl in levels]
+    # Only non-empty dependency depths matter. Updating Blender after an empty
+    # depth is pure overhead, and Chibi-Robo's large action sets multiplied
+    # that overhead into tens of thousands of depsgraph evaluations.
+    levels = [
+        filtered for lvl in levels
+        if (filtered := [i for i in lvl if i not in path_indices])
+    ]
 
     name_of = {i: bake_skeleton.bones[i].name for i in bake_indices}
     pose_bone_of = {i: armature.pose.bones[name_of[i]] for i in bake_indices}
@@ -173,12 +272,12 @@ def _bake_action(bone_tracks, action, max_frame, bake_skeleton, logger, armature
                 (raw[4].evaluate(frame), raw[5].evaluate(frame), raw[6].evaluate(frame)),
             )
         targets = bake_frame(bake_skeleton, frame_srts, bake_indices)
-        for level in levels:
+        for level_index, level in enumerate(levels):
             for idx in level:
                 pose_bone = pose_bone_of[idx]
                 pose_bone.matrix = Matrix(targets[idx])
                 # matrix_basis (and loc/rot/scale) are set synchronously by the
-                # matrix setter — read them back before the depsgraph update.
+                # matrix setter — read them back before any dependency update.
                 if frame < end_by_bone.get(idx, global_end):
                     baked = baked_by_bone[idx]
                     euler = pose_bone.rotation_euler
@@ -193,7 +292,11 @@ def _bake_action(bone_tracks, action, max_frame, bake_skeleton, logger, armature
                     baked[7].append((frame, scale[0]))
                     baked[8].append((frame, scale[1]))
                     baked[9].append((frame, scale[2]))
-            bpy.context.view_layer.update()
+            # A depsgraph evaluation is only needed before a later depth reads
+            # a child against this freshly-posed parent chain. The final level
+            # has no dependent level after it, so updating there is wasted.
+            if level_index + 1 < len(levels):
+                bpy.context.view_layer.update()
 
     reset_pose(armature)
     armature.animation_data.action = saved_action

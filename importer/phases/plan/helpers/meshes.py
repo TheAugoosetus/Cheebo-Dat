@@ -87,11 +87,21 @@ def plan_meshes(ir_model):
                 for cl in ir_mesh.color_layers
             ],
             normals=list(ir_mesh.normals) if ir_mesh.normals else None,
+            source_normals=(
+                list(ir_mesh.source_normals)
+                if getattr(ir_mesh, 'source_normals', None) else None
+            ),
             vertex_groups=plan_vertex_groups(ir_mesh),
             parent_bone_name=parent_bone_name,
             is_hidden=ir_mesh.is_hidden,
             shape_keys=list(ir_mesh.shape_keys) if ir_mesh.shape_keys else [],
             material_index=material_index,
+            source_skin_type=(
+                ir_mesh.bone_weights.type.value if ir_mesh.bone_weights else None
+            ),
+            source_vertex_formats=[
+                dict(fmt) for fmt in getattr(ir_mesh, 'source_vertex_formats', [])
+            ],
         ))
 
     br_instances = plan_mesh_instances(ir_model)

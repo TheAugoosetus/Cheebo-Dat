@@ -10,6 +10,7 @@ from .importer import Importer as IRImporter
 from .importer.phases.extract.extract import extract_dat
 from .importer.phases.route.route import route_sections
 from .shared.helpers.logger import Logger, StubLogger
+from .shared.version import PLUGIN_VERSION
 
 # Routing node types compatible with the legacy importer
 _LEGACY_TYPE_MAP = {
@@ -20,8 +21,8 @@ _LEGACY_TYPE_MAP = {
 
 class ImportHSD(bpy.types.Operator, ImportHelper):
     """Load a DAT model"""
-    bl_idname = "import_model.dat"
-    bl_label = "Import DAT"
+    bl_idname = "import_model.chibi_robo_dat"
+    bl_label = "Import Chibi-Robo DAT v%s" % PLUGIN_VERSION
     bl_options = {'UNDO'}
 
     files: CollectionProperty(name="File Path",
@@ -35,9 +36,21 @@ class ImportHSD(bpy.types.Operator, ImportHelper):
             ('COLO_XD', 'Colosseum / XD', 'Pokémon Colosseum and Pokémon XD: Gale of Darkness'),
             ('KIRBY_AIR_RIDE', 'Kirby Air Ride', 'Kirby Air Ride'),
             ('SMASH_BROS', 'Super Smash Bros.', 'Super Smash Bros. Melee'),
-            ('OTHER', 'Other', 'Unknown / unsupported game — falls back to Colosseum / XD routing rules'),
+            ('CHIBI_ROBO', 'Chibi-Robo!', 'Chibi-Robo! Plug Into Adventure!'),
+            ('OTHER', 'Other', 'Unknown / unsupported game — uses generic HSD routing rules'),
         ],
-        default='COLO_XD',
+        default='CHIBI_ROBO',
+    )
+    chibi_animation_mode: EnumProperty(
+        name='Chibi Animation Import',
+        description='How Chibi-Robo bone animations are brought into Blender.',
+        items=[
+            ('PRESERVE', 'Preserve Only (Fast)',
+             'Keep the original compressed HSD bone animation for lossless export without building editable pose F-curves. Best for model/material editing.'),
+            ('EDITABLE', 'Editable (Slow)',
+             'Bake Chibi-Robo bone animation into Blender pose F-curves so it can be previewed and edited. Large character DATs can take several minutes.'),
+        ],
+        default='PRESERVE',
     )
     colo_xd_kind: EnumProperty(
         name='Colo/XD Kind',
@@ -66,6 +79,8 @@ class ImportHSD(bpy.types.Operator, ImportHelper):
         layout.prop(self, "game")
         if self.game == 'COLO_XD':
             layout.prop(self, "colo_xd_kind")
+        if self.game == 'CHIBI_ROBO':
+            layout.prop(self, "chibi_animation_mode")
         layout.prop(self, "setup_workspace")
         layout.prop(self, "import_lights")
         layout.prop(self, "import_cameras")
@@ -103,6 +118,7 @@ class ImportHSD(bpy.types.Operator, ImportHelper):
         model_name = filename.split('.')[0] if filename else "unknown"
 
         logger = Logger(model_name=model_name)
+        logger.info("Chibi-Robo DAT Model plugin build %s", PLUGIN_VERSION)
 
         options = {
             "ik_hack": True,
@@ -112,6 +128,10 @@ class ImportHSD(bpy.types.Operator, ImportHelper):
             "import_cameras": self.import_cameras or filename.lower().endswith('.cam'),
             "include_shiny": True,
             "game": self.game,
+            "chibi_animation_mode": (
+                self.chibi_animation_mode if self.game == 'CHIBI_ROBO'
+                else 'EDITABLE'
+            ),
             "colo_xd_kind": self.colo_xd_kind if self.game == 'COLO_XD' else None,
         }
 
@@ -166,9 +186,9 @@ class ImportHSD(bpy.types.Operator, ImportHelper):
 
 
 class ExportHSD(bpy.types.Operator, ExportHelper):
-    """Export selected armature(s) as a DAT model"""
-    bl_idname = "export_model.dat"
-    bl_label = "Export DAT"
+    """Export the scene as a GameCube DAT/PKX model."""
+    bl_idname = "export_model.chibi_robo_dat"
+    bl_label = "Export Chibi-Robo DAT v%s" % PLUGIN_VERSION
 
     filename_ext = ".dat"
     filter_glob: StringProperty(default="*.dat;*.pkx", options={'HIDDEN'})
@@ -185,7 +205,10 @@ class ExportHSD(bpy.types.Operator, ExportHelper):
 
     @classmethod
     def poll(cls, context):
-        return any(obj.type == 'ARMATURE' for obj in context.scene.objects)
+        return any(
+            obj.type in ('ARMATURE', 'MESH')
+            for obj in context.scene.objects
+        )
 
     def execute(self, context):
         from .exporter.exporter import Exporter
@@ -196,6 +219,8 @@ class ExportHSD(bpy.types.Operator, ExportHelper):
             logger = Logger(verbose=self.verbose, model_name=model_name)
         else:
             logger = StubLogger()
+
+        logger.info("Chibi-Robo DAT Model plugin build %s", PLUGIN_VERSION)
 
         options = {
             'strip_names': self.strip_names,
@@ -249,11 +274,17 @@ def _setup_anim_workspace(context):
 
 
 def menu_func_import(self, context):
-    self.layout.operator(ImportHSD.bl_idname, text="Gamecube DAT Model (.dat)")
+    self.layout.operator(
+        ImportHSD.bl_idname,
+        text="Chibi-Robo DAT Model (.dat) — v%s" % PLUGIN_VERSION,
+    )
 
 
 def menu_func_export(self, context):
-    self.layout.operator(ExportHSD.bl_idname, text="Gamecube DAT Model (.dat)")
+    self.layout.operator(
+        ExportHSD.bl_idname,
+        text="Chibi-Robo DAT Model (.dat) — v%s" % PLUGIN_VERSION,
+    )
 
 
 _SHINY_CHANNEL_ITEMS = [

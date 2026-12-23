@@ -4,6 +4,8 @@ Pure executor. All decisions (inherit_scale, shader graphs, animation
 basis formula, coord conversions, FOV→lens, ...) are baked into BR by
 the Plan phase. This layer only calls bpy APIs.
 """
+import json
+
 from .helpers.skeleton import build_skeleton
 from .helpers.meshes import build_meshes
 from .helpers.animations import build_bone_animations, reset_pose
@@ -14,8 +16,10 @@ from .helpers.particles import build_particles
 
 try:
     from ....shared.helpers.logger import StubLogger
+    from ....shared.helpers.blender_fingerprint import armature_rest_fingerprint
 except (ImportError, SystemError):
     from shared.helpers.logger import StubLogger
+    from shared.helpers.blender_fingerprint import armature_rest_fingerprint
 
 
 def build_blender_scene(br_scene, context, options, logger=StubLogger()):
@@ -43,6 +47,9 @@ def build_blender_scene(br_scene, context, options, logger=StubLogger()):
         armature = build_skeleton(br_model.armature, context, logger=logger)
         material_lookup = build_meshes(br_model, armature, context, logger=logger)
         reset_pose(armature)
+        if armature.get("dat_game_origin") == "CHIBI_ROBO":
+            armature["dat_hsd_source_skeleton_fingerprint"] = (
+                armature_rest_fingerprint(armature))
 
         actions = []
         mat_slot_indices = {}
@@ -53,6 +60,17 @@ def build_blender_scene(br_scene, context, options, logger=StubLogger()):
                 br_model.armature.bake_skeleton, logger=logger,
                 material_lookup=material_lookup,
             )
+
+        if br_model.animation_slot_map and actions:
+            armature["dat_hsd_animation_slot_map"] = json.dumps(
+                list(br_model.animation_slot_map), separators=(',', ':'))
+            armature["dat_hsd_animation_action_names"] = json.dumps(
+                [a.name for a in actions], separators=(',', ':'))
+            armature["dat_hsd_animation_slot_count"] = len(br_model.animation_slot_map)
+            armature["dat_hsd_animation_unique_count"] = len(actions)
+            logger.info(
+                "  Chibi animation slot map: %d DAT slot(s) -> %d unique Blender Action(s)",
+                len(br_model.animation_slot_map), len(actions))
 
         build_constraints(br_model.constraints, armature, logger)
         build_particles(br_model.particles, armature, context, logger=logger)

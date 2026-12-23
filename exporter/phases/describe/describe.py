@@ -13,14 +13,18 @@ copy via the pure ``plan_*`` helpers. Those copies are not handed to the
 plan phase — plan re-derives IR from BR itself, keeping BR → IR a
 self-contained transform that works on any BRScene.
 """
+import json
 import bpy
 
 try:
     from ....shared.BR.scene import BRScene, BRModel
     from ....shared.BR.fog import BRFog
     from ....shared.helpers.logger import StubLogger
-    from .helpers.armature import describe_armature
-    from .helpers.meshes import describe_meshes
+    from .helpers.armature import (
+        describe_armature, make_static_root_armature,
+        make_static_hierarchy_armature,
+    )
+    from .helpers.meshes import describe_meshes, describe_static_meshes
     from .helpers.animations import describe_actions
     from .helpers.constraints import describe_constraints
     from .helpers.lights import describe_lights
@@ -38,8 +42,11 @@ except (ImportError, SystemError):
     from shared.BR.scene import BRScene, BRModel
     from shared.BR.fog import BRFog
     from shared.helpers.logger import StubLogger
-    from exporter.phases.describe.helpers.armature import describe_armature
-    from exporter.phases.describe.helpers.meshes import describe_meshes
+    from exporter.phases.describe.helpers.armature import (
+        describe_armature, make_static_root_armature,
+        make_static_hierarchy_armature,
+    )
+    from exporter.phases.describe.helpers.meshes import describe_meshes, describe_static_meshes
     from exporter.phases.describe.helpers.animations import describe_actions
     from exporter.phases.describe.helpers.constraints import describe_constraints
     from exporter.phases.describe.helpers.lights import describe_lights
@@ -69,10 +76,25 @@ def describe_scene(context, options=None, logger=StubLogger(), output_ext=''):
     logger.info("=== Export Phase 1: Describe Blender Scene ===")
 
     armatures = [obj for obj in context.scene.objects if obj.type == 'ARMATURE']
+    static_mesh_objects = (
+        [obj for obj in context.scene.objects if obj.type == 'MESH']
+        if not armatures else []
+    )
+    static_hierarchy_objects = []
     if not armatures:
-        raise ValueError(
-            "No armatures in the scene. The scene must contain at least one armature to export."
-        )
+        if output_ext == 'pkx':
+            raise ValueError(
+                "Armatureless export supports static DAT models only; PKX output "
+                "still requires an armature with PKX metadata."
+            )
+        if not static_mesh_objects:
+            raise ValueError(
+                "No armatures or mesh objects in the scene. Nothing can be exported."
+            )
+        static_hierarchy_objects = _collect_static_hierarchy_objects(
+            static_mesh_objects)
+        _validate_armatureless_static_meshes(
+            static_mesh_objects, static_hierarchy_objects)
 
     # Note: baked-transforms validation lives in pre_process (user-facing,
     # runs before the pipeline starts) and in plan (BR-side defense-in-depth).
@@ -82,14 +104,21 @@ def describe_scene(context, options=None, logger=StubLogger(), output_ext=''):
     use_bezier = options.get('sparsify_bezier', True)
 
     br_models = []
-    # One image cache spans all armatures so a bpy Image datablock shared
-    # across models is serialised into a single BRImage (pixel readback is
-    # the expensive part; sharing also lets plan/compose dedup downstream).
+    # One image cache spans all models so a bpy Image datablock shared
+    # across them is serialised into a single BRImage.
     image_cache = {}
-    for armature in armatures:
-        logger.info("  Processing armature '%s'", armature.name)
-        br_model = _describe_one_model(armature, use_bezier, logger, image_cache)
-        br_models.append(br_model)
+    if armatures:
+        for armature in armatures:
+            logger.info("  Processing armature '%s'", armature.name)
+            br_model = _describe_one_model(armature, use_bezier, logger, image_cache)
+            br_models.append(br_model)
+    else:
+        br_models.append(
+            _describe_static_model(
+                static_mesh_objects, logger, image_cache,
+                hierarchy_objects=static_hierarchy_objects,
+            )
+        )
 
     # In multi-armature scenes actions attach only when bound to an armature
     # (assigned / NLA / matching OBJECT slot / name prefix) — surface any
@@ -116,7 +145,7 @@ def describe_scene(context, options=None, logger=StubLogger(), output_ext=''):
     br_scene = BRScene(models=br_models, lights=br_lights, cameras=br_cameras,
                        fogs=br_fogs)
 
-    shiny_params = extract_shiny_params(armatures, logger)
+    shiny_params = extract_shiny_params(armatures, logger) if armatures else None
 
     # Build action_name → DAT animation index from the first model's
     # action ordering (compose ultimately keys DAT animation slots off
@@ -126,12 +155,148 @@ def describe_scene(context, options=None, logger=StubLogger(), output_ext=''):
         for idx, br_action in enumerate(br_models[0].actions):
             action_name_to_index[br_action.name] = idx
 
-    pkx_header = extract_pkx_header(armatures, action_name_to_index, logger)
+    pkx_header = (
+        extract_pkx_header(armatures, action_name_to_index, logger)
+        if armatures else None
+    )
 
     logger.info("=== Export Phase 1 complete: %d model(s), %d light(s), %d camera(s), shiny=%s, pkx=%s ===",
                 len(br_scene.models), len(br_scene.lights), len(br_scene.cameras),
                 shiny_params is not None, pkx_header is not None)
     return br_scene, shiny_params, pkx_header
+
+
+def _collect_static_hierarchy_objects(mesh_objects):
+    """Collect MESH/EMPTY nodes needed to preserve explicit mesh parenting.
+
+    With no MESH/EMPTY parent relation the exporter stays in flat mode. When
+    such parenting exists, every mesh plus its MESH/EMPTY ancestors becomes a
+    JOBJ in the static hierarchy.
+    """
+    found_parent_link = False
+    by_id = {id(obj): obj for obj in mesh_objects}
+    for mesh in mesh_objects:
+        parent = getattr(mesh, "parent", None)
+        while parent is not None and getattr(parent, "type", None) in ("MESH", "EMPTY"):
+            found_parent_link = True
+            by_id[id(parent)] = parent
+            parent = getattr(parent, "parent", None)
+    return list(by_id.values()) if found_parent_link else []
+
+
+def _animation_data_active(anim):
+    if anim is None:
+        return False
+    if getattr(anim, "action", None) is not None:
+        return True
+    if getattr(anim, "drivers", None):
+        return True
+    return any(
+        getattr(track, "strips", None)
+        for track in (getattr(anim, "nla_tracks", None) or ())
+    )
+
+
+def _validate_armatureless_static_meshes(mesh_objects, hierarchy_objects=None):
+    """Reject states that cannot be represented by a static JOBJ hierarchy."""
+    animated = []
+    material_animated = []
+    armature_modified = []
+    shape_keyed = []
+
+    hierarchy_objects = list(hierarchy_objects or [])
+    objects_to_check = {}
+    for obj in list(mesh_objects) + hierarchy_objects:
+        objects_to_check[id(obj)] = obj
+
+    for obj in objects_to_check.values():
+        if _animation_data_active(getattr(obj, 'animation_data', None)):
+            animated.append(obj.name)
+
+    for obj in mesh_objects:
+        data = getattr(obj, 'data', None)
+        shape_keys = getattr(data, 'shape_keys', None) if data is not None else None
+        key_blocks = getattr(shape_keys, 'key_blocks', None) if shape_keys is not None else None
+        if key_blocks is not None and len(key_blocks) > 1:
+            shape_keyed.append(obj.name)
+
+        for material in (
+                (getattr(data, 'materials', None) or ())
+                if data is not None else ()):
+            if material is None:
+                continue
+            node_tree = getattr(material, 'node_tree', None)
+            if (_animation_data_active(getattr(material, 'animation_data', None))
+                    or _animation_data_active(
+                        getattr(node_tree, 'animation_data', None)
+                        if node_tree is not None else None)):
+                material_animated.append(getattr(material, 'name', obj.name))
+
+        for modifier in getattr(obj, 'modifiers', ()) or ():
+            if getattr(modifier, 'type', None) == 'ARMATURE':
+                armature_modified.append(obj.name)
+                break
+
+    if animated:
+        raise ValueError(
+            "Armatureless DAT export is static-only. Object animation or "
+            "drivers found on: " + ", ".join(sorted(set(animated)))
+        )
+    if material_animated:
+        raise ValueError(
+            "Armatureless DAT export is static-only. Material animation or "
+            "drivers found on: " + ", ".join(sorted(set(material_animated)))
+        )
+    if shape_keyed:
+        raise ValueError(
+            "Armatureless DAT export cannot preserve shape keys yet. Meshes: "
+            + ", ".join(sorted(set(shape_keyed)))
+        )
+    if armature_modified:
+        raise ValueError(
+            "Armatureless DAT export cannot preserve Armature modifiers. "
+            "Apply/remove the modifier or export with its armature. Meshes: "
+            + ", ".join(sorted(set(armature_modified)))
+        )
+
+
+def _describe_static_model(mesh_objects, logger, image_cache=None,
+                           hierarchy_objects=None):
+    """Describe a no-armature Blender scene as a rigid HSD model."""
+    model_name = mesh_objects[0].name if len(mesh_objects) == 1 else "StaticModel"
+    hierarchy_objects = list(hierarchy_objects or [])
+
+    if hierarchy_objects:
+        br_armature, owner_names = make_static_hierarchy_armature(
+            hierarchy_objects, model_name + "_HSDHierarchy")
+        fallback_root = br_armature.bones[0].name
+        bone_names = {bone.name for bone in br_armature.bones}
+    else:
+        br_armature = make_static_root_armature(model_name + "_HSDRoot")
+        owner_names = {}
+        fallback_root = "Root"
+        bone_names = {"Root"}
+
+    br_meshes, _instances, br_materials, _blender_materials = (
+        describe_static_meshes(
+            mesh_objects,
+            root_bone_name=fallback_root,
+            mesh_owner_names=owner_names,
+            bone_names=bone_names,
+            logger=logger,
+            image_cache=image_cache,
+        )
+    )
+    if not br_meshes:
+        raise ValueError(
+            "Armatureless scene contains no mesh geometry with faces to export."
+        )
+    return BRModel(
+        name=model_name,
+        armature=br_armature,
+        meshes=br_meshes,
+        materials=br_materials,
+    )
 
 
 def _describe_fogs(context, logger=StubLogger()):
@@ -170,6 +335,16 @@ def _describe_one_model(armature, use_bezier, logger, image_cache=None):
     self-contained transform that works on any BRScene, not only one
     produced by this describe phase.
     """
+    source_game = armature.get("dat_game_origin")
+    source_build = armature.get("dat_plugin_build")
+    logger.info(
+        "  Source metadata: game=%s imported_by=%s alias_slots=%s unique_actions=%s",
+        source_game or "<none>",
+        source_build or "<none>",
+        armature.get("dat_hsd_animation_slot_count", "<none>"),
+        armature.get("dat_hsd_animation_unique_count", "<none>"),
+    )
+
     br_armature = describe_armature(armature, logger=logger)
     ir_bones = plan_armature(br_armature, logger=logger)
 
@@ -196,11 +371,36 @@ def _describe_one_model(armature, use_bezier, logger, image_cache=None):
     # BRBoneTracks with the same field names, so they pass straight in.
     maybe_dump_diagnostic(armature, ir_bones, br_actions, logger)
 
+    animation_slot_map = []
+    raw_slot_map = armature.get("dat_hsd_animation_slot_map")
+    if isinstance(raw_slot_map, str) and raw_slot_map:
+        try:
+            parsed = json.loads(raw_slot_map)
+            if (isinstance(parsed, list)
+                    and all(isinstance(i, int) for i in parsed)
+                    and all(0 <= i < len(br_actions) for i in parsed)):
+                animation_slot_map = parsed
+        except (ValueError, TypeError):
+            logger.warning("  Invalid dat_hsd_animation_slot_map metadata; aliases will not be restored")
+
+    if source_game == "CHIBI_ROBO":
+        expected_slots = armature.get("dat_hsd_animation_slot_count")
+        if expected_slots and not animation_slot_map:
+            logger.warning(
+                "  Chibi source reports %s original animation slots but no valid "
+                "slot map survived; export would duplicate unique actions",
+                expected_slots)
+        elif animation_slot_map:
+            logger.info(
+                "  Restoring Chibi animation aliases: %d slot(s) from %d unique Action(s)",
+                len(animation_slot_map), len(br_actions))
+
     return BRModel(
         name=armature.name,
         armature=br_armature,
         meshes=br_meshes,
         materials=br_materials,
         actions=br_actions,
+        animation_slot_map=animation_slot_map,
         constraints=br_constraints,
     )

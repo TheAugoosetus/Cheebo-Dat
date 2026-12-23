@@ -4,6 +4,10 @@ Pure bpy executor — geometry, UV/color layers, vertex groups, instance
 copies, parent-bone ownership, and material node graphs all come
 pre-decided from the Plan phase.
 """
+import json
+import base64
+import struct
+import zlib
 import bpy
 from mathutils import Matrix, Vector
 
@@ -59,6 +63,17 @@ def build_meshes(br_model, armature, context, logger=StubLogger()):
         # baked geometry about the template whenever those bones are posed.
         copy.data = copy.data.copy()
         copy.data.transform(Matrix(instance.matrix_local))
+        # The instance has just baked a different placement into its geometry.
+        # Exact source normals from the template PObject are therefore no
+        # longer valid for this copy. Let export use the transformed Blender
+        # normals rather than incorrectly restoring the template stream.
+        for key in (
+            "dat_hsd_source_normals_b64",
+            "dat_hsd_source_normal_count",
+            "dat_hsd_source_normal_fingerprint",
+        ):
+            if key in copy:
+                del copy[key]
         for modifier in list(copy.modifiers):
             if modifier.type == 'ARMATURE':
                 copy.modifiers.remove(modifier)
@@ -82,6 +97,11 @@ def _build_mesh(br_mesh, armature, logger, mesh_idx, material=None):
     mesh_data = bpy.data.meshes.new(br_mesh.name)
     mesh_object = bpy.data.objects.new(br_mesh.name, mesh_data)
     mesh_object.location = Vector((0, 0, 0))
+    if br_mesh.source_skin_type is not None:
+        mesh_object["dat_hsd_skin_type"] = br_mesh.source_skin_type
+    if br_mesh.source_vertex_formats:
+        mesh_object["dat_hsd_vertex_formats"] = json.dumps(
+            br_mesh.source_vertex_formats, separators=(',', ':'))
 
     bpy.context.scene.collection.objects.link(mesh_object)
 
@@ -108,6 +128,28 @@ def _build_mesh(br_mesh, armature, logger, mesh_idx, material=None):
         for poly in mesh_data.polygons:
             poly.use_smooth = True
         mesh_data.normals_split_custom_set(br_mesh.normals)
+
+    # Blender requires custom normals to be unit vectors, so its visible
+    # normal layer cannot retain the tiny fixed-point magnitude differences
+    # present in stock HSD S8/S16 normals. Store the exact decoded source
+    # values as compressed object metadata. Post-process stamps the edit
+    # fingerprint only after its coordinate-system bake has finished.
+    #
+    # Preserve the exact source side-channel for every imported HSD skin
+    # mode. Post-process fingerprints the finished Blender mesh *plus* its
+    # skinning context (owner, weights, rest skeleton, HSD skeleton flags).
+    # Export reuses this payload only while that full fingerprint still
+    # matches; any weighted/rigid coordinate-space edit therefore falls back
+    # to rebuilding normals from Blender's editable display representation.
+    if (br_mesh.source_normals
+            and br_mesh.source_skin_type in ("RIGID", "SINGLE_BONE", "WEIGHTED")
+            and len(br_mesh.source_normals) == len(mesh_data.loops)):
+        raw = bytearray()
+        for normal in br_mesh.source_normals:
+            raw.extend(struct.pack(">fff", *normal))
+        mesh_object["dat_hsd_source_normals_b64"] = base64.b64encode(
+            zlib.compress(bytes(raw), 9)).decode("ascii")
+        mesh_object["dat_hsd_source_normal_count"] = len(br_mesh.source_normals)
 
     if br_mesh.is_hidden:
         mesh_object.hide_render = True

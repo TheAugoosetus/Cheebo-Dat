@@ -5,8 +5,14 @@ nodes + links and emits the corresponding ``nodes.new()`` / ``links.new()``
 calls. All TEV, pixel-engine, and output-shader logic lives in the Plan
 phase (``importer/phases/plan/helpers/materials.py``).
 """
+import base64
 import bpy
 import numpy as np
+
+try:
+    from .....shared.helpers.blender_fingerprint import material_routing_fingerprint
+except (ImportError, SystemError):
+    from shared.helpers.blender_fingerprint import material_routing_fingerprint
 
 
 def build_material(br_material, image_cache=None):
@@ -21,6 +27,12 @@ def build_material(br_material, image_cache=None):
 
     mat = bpy.data.materials.new(br_material.name)
     mat.use_nodes = True
+    if br_material.source_color_source is not None:
+        mat["dat_hsd_color_source"] = br_material.source_color_source
+    if br_material.source_alpha_source is not None:
+        mat["dat_hsd_alpha_source"] = br_material.source_alpha_source
+    if getattr(br_material, "source_no_depth_update", False):
+        mat["dat_hsd_no_zupdate"] = True
     if br_material.use_backface_culling:
         mat.use_backface_culling = True
     if br_material.blend_method is not None:
@@ -64,6 +76,12 @@ def build_material(br_material, image_cache=None):
         from_socket = _resolve_socket(from_node.outputs, link.from_output)
         to_socket = _resolve_socket(to_node.inputs, link.to_input)
         links.new(from_socket, to_socket)
+
+    if (br_material.source_color_source is not None
+            or br_material.source_alpha_source is not None):
+        mat["dat_hsd_source_routing_fingerprint"] = (
+            material_routing_fingerprint(mat)
+        )
 
     return mat
 
@@ -139,6 +157,26 @@ def _resolve_image(br_image, image_cache):
         bpy_image.dat_gx_format = br_image.gx_format_override
     if br_image.palette_format_override is not None and hasattr(bpy_image, 'dat_palette_format'):
         bpy_image.dat_palette_format = br_image.palette_format_override
+
+    # Blender only stores decoded RGBA pixels. Preserve the exact source GX
+    # image/TLUT payload beside the editable image so an untouched imported
+    # texture can round-trip without a lossy CMPR/palette recompression.
+    if br_image.source_raw_image_data is not None:
+        bpy_image["dat_hsd_source_image_b64"] = base64.b64encode(
+            br_image.source_raw_image_data).decode("ascii")
+    if br_image.source_raw_palette_data is not None:
+        bpy_image["dat_hsd_source_palette_b64"] = base64.b64encode(
+            br_image.source_raw_palette_data).decode("ascii")
+    if br_image.source_format_id is not None:
+        bpy_image["dat_hsd_source_format_id"] = int(br_image.source_format_id)
+    if br_image.source_palette_format_id is not None:
+        bpy_image["dat_hsd_source_palette_format_id"] = int(
+            br_image.source_palette_format_id)
+    if br_image.source_palette_entry_count:
+        bpy_image["dat_hsd_source_palette_entry_count"] = int(
+            br_image.source_palette_entry_count)
+    if br_image.source_pixel_hash:
+        bpy_image["dat_hsd_source_pixel_hash"] = br_image.source_pixel_hash
 
     image_cache[br_image.cache_key] = bpy_image
     return bpy_image

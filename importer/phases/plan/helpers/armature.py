@@ -9,9 +9,11 @@ import os
 
 try:
     from .....shared.BR.armature import BRArmature, BRBone, BRBoneSpline
+    from .....shared.version import PLUGIN_VERSION
     from .animations import build_bake_skeleton, scale_baked_indices
 except (ImportError, SystemError):
     from shared.BR.armature import BRArmature, BRBone, BRBoneSpline
+    from shared.version import PLUGIN_VERSION
     from importer.phases.plan.helpers.animations import (
         build_bake_skeleton, scale_baked_indices,
     )
@@ -118,6 +120,7 @@ def plan_armature(ir_model, options=None, model_index=0):
             rotation_mode='XYZ',
             is_hidden=ir_bone.is_hidden,
             spline=_plan_bone_spline(ir_bone.spline),
+            source_hsd_flags=ir_bone.flags,
         )
         for i, ir_bone in enumerate(ir_model.bones)
     ]
@@ -128,4 +131,12 @@ def plan_armature(ir_model, options=None, model_index=0):
         display_type='STICK' if ik_hack else 'OCTAHEDRAL',
         matrix_basis=_Y_UP_TO_Z_UP,
         bake_skeleton=bake_skeleton,
+        custom_props=(
+            {
+                "dat_game_origin": options.get("game"),
+                "dat_plugin_build": PLUGIN_VERSION,
+            }
+            if options.get("game") else
+            {"dat_plugin_build": PLUGIN_VERSION}
+        ),
     )

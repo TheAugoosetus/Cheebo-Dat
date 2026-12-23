@@ -13,6 +13,9 @@ pass can faithfully serialise pose fcurves into ``BRBoneTrack`` and
 """
 import math
 import re
+import json
+import base64
+import binascii
 import bpy
 from mathutils import Matrix, Vector, Euler, Quaternion
 
@@ -21,6 +24,9 @@ try:
     from .....shared.IR.enums import Interpolation
     from .....shared.helpers.math_shim import compile_srt_matrix
     from .....shared.helpers.logger import StubLogger
+    from .....shared.helpers.blender_fingerprint import (
+        armature_rest_fingerprint, pose_action_fingerprint,
+    )
     from .material_animations_decode import (
         describe_material_animations_for_action,
         build_material_lookup_from_meshes,
@@ -30,6 +36,9 @@ except (ImportError, SystemError):
     from shared.IR.enums import Interpolation
     from shared.helpers.math_shim import compile_srt_matrix
     from shared.helpers.logger import StubLogger
+    from shared.helpers.blender_fingerprint import (
+        armature_rest_fingerprint, pose_action_fingerprint,
+    )
     from exporter.phases.describe.helpers.material_animations_decode import (
         describe_material_animations_for_action,
         build_material_lookup_from_meshes,
@@ -82,6 +91,18 @@ def _actions_for_armature(all_actions, armature, armature_count):
     prefix = (armature.name.split('_skeleton_')[0]
               if '_skeleton_' in armature.name else armature.name)
 
+    imported_action_names = set()
+    raw_names = armature.get("dat_hsd_animation_action_names")
+    if isinstance(raw_names, str) and raw_names:
+        try:
+            parsed_names = json.loads(raw_names)
+            if isinstance(parsed_names, list):
+                imported_action_names = {
+                    n for n in parsed_names if isinstance(n, str) and n
+                }
+        except (ValueError, TypeError):
+            pass
+
     def _prefix_match(action):
         return action.name.startswith(prefix + '_')
 
@@ -91,6 +112,9 @@ def _actions_for_armature(all_actions, armature, armature_count):
 
     actions = []
     for action in all_actions:
+        if action.name in imported_action_names:
+            actions.append(action)
+            continue
         if action is assigned or id(action) in nla_actions:
             actions.append(action)
             continue
@@ -148,6 +172,16 @@ def describe_bone_animations(armature, bones, logger=StubLogger(), use_bezier=Tr
     bone_data = _build_bone_data(bones)
     bone_name_to_index = {b.name: i for i, b in enumerate(bones)}
 
+    stored_skeleton_fp = armature.get("dat_hsd_source_skeleton_fingerprint")
+    source_skeleton_pristine = bool(
+        isinstance(stored_skeleton_fp, str)
+        and stored_skeleton_fp
+        and stored_skeleton_fp == armature_rest_fingerprint(armature)
+    )
+    if stored_skeleton_fp and not source_skeleton_pristine:
+        logger.info(
+            "  Chibi source skeleton was edited; raw HSD animation passthrough disabled")
+
     # Each pose bone exposes exactly one *active* rotation channel, chosen by
     # its rotation_mode. An Action can still carry stale fcurves for the other
     # channel (e.g. flat identity rotation_quaternion curves left behind after
@@ -162,8 +196,11 @@ def describe_bone_animations(armature, bones, logger=StubLogger(), use_bezier=Tr
 
     anim_sets = []
     for action in actions:
-        anim_set = _describe_action(action, bones, bone_data, bone_name_to_index, logger, use_bezier,
-                                    bone_rotation_modes)
+        anim_set = _describe_action(
+            action, bones, bone_data, bone_name_to_index, logger, use_bezier,
+            bone_rotation_modes,
+            allow_source_passthrough=source_skeleton_pristine,
+        )
         if anim_set is None:
             # Count what we saw so the user can tell whether the action is
             # empty, points at unknown bones, or has its fcurves trapped in
@@ -191,6 +228,17 @@ def describe_bone_animations(armature, bones, logger=StubLogger(), use_bezier=Tr
 
 
 def _collect_slot_ordered_action_names(armature):
+    # Chibi-Robo stores the unique imported Action order explicitly because
+    # the original DAT animation table may contain many aliases to one root.
+    raw_chibi_order = armature.get("dat_hsd_animation_action_names")
+    if isinstance(raw_chibi_order, str) and raw_chibi_order:
+        try:
+            names = json.loads(raw_chibi_order)
+            if isinstance(names, list) and all(isinstance(n, str) for n in names):
+                return names
+        except (ValueError, TypeError):
+            pass
+
     if armature.get("dat_pkx_format") is None:
         return None
 
@@ -290,8 +338,27 @@ def _bone_fcurves_frame_range(bone_fcurves):
 
 
 def _describe_action(action, bones, bone_data, bone_name_to_index, logger, use_bezier=True,
-                     bone_rotation_modes=None):
+                     bone_rotation_modes=None, allow_source_passthrough=False):
     bone_rotation_modes = bone_rotation_modes or {}
+
+    if allow_source_passthrough:
+        source = _read_pristine_source_hsd_animation(action)
+        if source is not None:
+            channel_count = sum(
+                len((entry.get("animation") or {}).get("frames", []))
+                for entry in source.get("bones", [])
+                if isinstance(entry, dict)
+            )
+            logger.info(
+                "    action '%s': reusing %d original compressed HSD FObj channel(s)",
+                action.name, channel_count)
+            return IRBoneAnimationSet(
+                name=action.name,
+                tracks=[],
+                loop=bool(source.get("loop", False)),
+                source_hsd_animation=source,
+            )
+    source_channel_masks = _read_source_channel_masks(action)
     bone_fcurves = {}
     for fc in action.fcurves:
         match = re.match(r'pose\.bones\["(.+?)"\]\.(.+)', fc.data_path)
@@ -316,6 +383,12 @@ def _describe_action(action, bones, bone_data, bone_name_to_index, logger, use_b
 
     tracks = []
     for bone_name, channels in bone_fcurves.items():
+        # Imported HSD actions can contain extra Blender-only pose curves
+        # produced by the bake. If source metadata exists, bones absent from
+        # that metadata had no source Animation node and must not be exported.
+        if source_channel_masks is not None and bone_name not in source_channel_masks:
+            continue
+
         bone_idx = bone_name_to_index.get(bone_name)
         if bone_idx is None:
             continue
@@ -323,7 +396,11 @@ def _describe_action(action, bones, bone_data, bone_name_to_index, logger, use_b
         track = _unbake_bone_track(
             bone_name, bone_idx, channels, bone_data, bones,
             frame_start, frame_end, end_frame, logger, use_bezier,
-            bone_rotation_modes.get(bone_name, 'XYZ'))
+            bone_rotation_modes.get(bone_name, 'XYZ'),
+            source_channel_mask=(
+                source_channel_masks.get(bone_name)
+                if source_channel_masks is not None else None
+            ))
         if track is not None:
             tracks.append(track)
 
@@ -343,6 +420,89 @@ def _describe_action(action, bones, bone_data, bone_name_to_index, logger, use_b
     return anim_set
 
 
+def _read_pristine_source_hsd_animation(action):
+    """Return decoded raw HSD animation metadata when the pose Action is unchanged."""
+    raw = action.get("dat_hsd_source_animation")
+    baseline = action.get("dat_hsd_source_pose_fingerprint")
+    if not isinstance(raw, str) or not raw:
+        return None
+    if not isinstance(baseline, str) or not baseline:
+        return None
+    if pose_action_fingerprint(action) != baseline:
+        return None
+
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("bones"), list):
+        return None
+
+    bones = []
+    try:
+        for entry in parsed["bones"]:
+            if entry is None:
+                bones.append(None)
+                continue
+            if not isinstance(entry, dict):
+                return None
+            out_entry = {
+                "aj_flags": int(entry.get("aj_flags", 0)),
+                "animation": None,
+            }
+            anim = entry.get("animation")
+            if anim is not None:
+                frames = []
+                for frame in anim.get("frames", []):
+                    frames.append({
+                        "type": int(frame.get("type", 0)),
+                        "start_frame": float(frame.get("start_frame", 0.0)),
+                        "frac_value": int(frame.get("frac_value", 0)),
+                        "frac_slope": int(frame.get("frac_slope", 0)),
+                        "raw_ad": base64.b64decode(frame.get("raw_ad", "")),
+                    })
+                if bool(anim.get("has_joint_target", False)):
+                    # PATH/targeted AObjs need a reconstructed Joint pointer.
+                    # Until that mapping is stored, use the editable rebuild
+                    # path rather than emitting a stale/null target.
+                    return None
+                out_entry["animation"] = {
+                    "flags": int(anim.get("flags", 0)),
+                    "end_frame": float(anim.get("end_frame", 0.0)),
+                    "has_joint_target": False,
+                    "frames": frames,
+                }
+            bones.append(out_entry)
+    except (TypeError, ValueError, binascii.Error):
+        return None
+
+    return {
+        "bones": bones,
+        "loop": bool(parsed.get("loop", False)),
+    }
+
+
+def _read_source_channel_masks(action):
+    """Return imported HSD per-bone channel masks, or None for authored Actions."""
+    raw = action.get("dat_hsd_channel_masks")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    out = {}
+    for name, mask in parsed.items():
+        if isinstance(name, str):
+            try:
+                out[name] = int(mask)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
 def _prefer_quaternion_rotation(rotation_mode, has_quat_fcurves, has_euler_fcurves):
     """Decide whether to read a bone's rotation from its quaternion fcurves.
 
@@ -360,7 +520,7 @@ def _prefer_quaternion_rotation(rotation_mode, has_quat_fcurves, has_euler_fcurv
 
 def _unbake_bone_track(bone_name, bone_idx, channels, bone_data, bones,
                        frame_start, frame_end, end_frame, logger, use_bezier=True,
-                       rotation_mode='XYZ'):
+                       rotation_mode='XYZ', source_channel_mask=None):
     bd = bone_data[bone_idx]
     parent_idx = bd['parent_index']
     use_legacy = bd['use_legacy']
@@ -450,6 +610,18 @@ def _unbake_bone_track(bone_name, bone_idx, channels, bone_data, bones,
         rotation = [_sparsify(ch) for ch in rot_channels]
         location = [_sparsify(ch) for ch in loc_channels]
         scale = [_sparsify(ch) for ch in scl_channels]
+
+    if source_channel_mask is not None:
+        # Bits 0..2 = rotation XYZ, 3..5 = location XYZ, 6..8 = scale XYZ.
+        # Drop constant helper channels that Blender needed for pose baking but
+        # which did not exist in the source HSD Animation.
+        for axis in range(3):
+            if not (source_channel_mask & (1 << axis)):
+                rotation[axis] = []
+            if not (source_channel_mask & (1 << (3 + axis))):
+                location[axis] = []
+            if not (source_channel_mask & (1 << (6 + axis))):
+                scale[axis] = []
 
     return IRBoneTrack(
         bone_name=bone_name,
