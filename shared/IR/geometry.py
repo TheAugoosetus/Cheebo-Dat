@@ -12,7 +12,16 @@ class IRMesh:
     faces: list[list[int]]
     uv_layers: list[IRUVLayer] = field(default_factory=list)
     color_layers: list[IRColorLayer] = field(default_factory=list)
+    # Editable/display normals, one per face loop. For WEIGHTED meshes the
+    # importer envelope-deforms these into the same presentation frame Blender
+    # edits; compose reverses that normal deformation before DAT encoding.
     normals: list[tuple[float, float, float]] | None = None
+    # Exact decoded DAT normal values before Blender/unit normalization and
+    # before any envelope normal deformation. These remain in the source
+    # PObject's bind/local space. Blender stores them as preservation metadata
+    # and reuses them only while a fingerprint proves geometry *and skinning
+    # context* are unchanged; edited meshes rebuild from `normals` instead.
+    source_normals: list[tuple[float, float, float]] | None = None
     material: object = None  # IRMaterial, typed loosely to avoid circular import
     bone_weights: IRBoneWeights | None = None
     shape_keys: list[IRShapeKey] | None = None
@@ -21,6 +30,10 @@ class IRMesh:
     local_matrix: list[list[float]] | None = None
     cull_front: bool = False
     cull_back: bool = False
+    # Source GX vertex descriptor words, one dict per original attribute.
+    # Preserved through Blender so imported DATs can keep their compact
+    # fixed-point position/normal/UV storage instead of expanding to F32.
+    source_vertex_formats: list[dict] = field(default_factory=list)
     # Opaque stable identifier used for cross-references (e.g.
     # IRMaterialTrack.material_mesh_name → this id). Not for display.
     # Minted at describe time and preserved through plan / merge /

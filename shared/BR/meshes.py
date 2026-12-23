@@ -35,7 +35,12 @@ class BRMesh:
     faces: list[list[int]]
     uv_layers: list[BRUVLayer] = field(default_factory=list)
     color_layers: list[BRColorLayer] = field(default_factory=list)
+    # Editable/display normals in the mesh's presentation space.
     normals: list[tuple[float, float, float]] | None = None
+    # Optional exact DAT bind/local normals carried as preservation metadata.
+    # Blender build persists this side-channel for imported HSD skin modes;
+    # export keeps it only while the mesh/skinning fingerprint remains valid.
+    source_normals: list[tuple[float, float, float]] | None = None
     vertex_groups: list[BRVertexGroup] = field(default_factory=list)
     parent_bone_name: str | None = None  # records mesh → bone ownership
     is_hidden: bool = False
@@ -44,6 +49,12 @@ class BRMesh:
     # Index into BRModel.materials, or None for a placeholder material.
     # Build phase resolves: identical material_index → same bpy material.
     material_index: int | None = None
+    # Original HSD skin mode when imported. Blender vertex groups alone cannot
+    # distinguish a rigid attachment from a one-bone weighted envelope.
+    source_skin_type: str | None = None
+    # Source GX vertex descriptor metadata (JSON-safe dicts). Blender has no
+    # native concept of component_frac / S8 / S16 vertex-buffer packing.
+    source_vertex_formats: list[dict] = field(default_factory=list)
 
 
 @dataclass

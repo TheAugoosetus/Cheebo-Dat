@@ -19,6 +19,12 @@ class BRImage:
     pack: bool = True
     gx_format_override: str | None = None  # stored on bpy_image.dat_gx_format
     palette_format_override: str | None = None  # stored on bpy_image.dat_palette_format
+    source_raw_image_data: bytes | None = None
+    source_raw_palette_data: bytes | None = None
+    source_format_id: int | None = None
+    source_palette_format_id: int | None = None
+    source_palette_entry_count: int = 0
+    source_pixel_hash: str | None = None
 
 
 @dataclass
@@ -79,3 +85,16 @@ class BRMaterial:
     # Dedup key used by build to share one bpy material between meshes.
     # A plan-time constructed tuple like (id(ir_material), cull_f, cull_b).
     dedup_key: object = None
+    # Original HSD MObj color/alpha routing. Blender's node graph can be
+    # semantically ambiguous (especially a lit VERTEX source represented by
+    # a white helper RGB node), so imported materials carry this hint.
+    source_color_source: str | None = None
+    source_alpha_source: str | None = None
+    # Original HSD Material.diffuse value. For VERTEX-only routing this
+    # field is not represented by an editable Blender color node, but it is
+    # still real source data and must survive a pristine round trip.
+    source_diffuse_color: tuple[float, float, float, float] | None = None
+    # Imported HSD MObj depth-write state. Build stores this as Blender
+    # metadata so editing geometry/materials does not silently erase it.
+    source_no_depth_update: bool = False
+    source_routing_pristine: bool = False

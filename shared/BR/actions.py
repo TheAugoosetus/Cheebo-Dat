@@ -41,6 +41,10 @@ class BRBakeSkeleton:
     bones: list[BRBakeBone] = field(default_factory=list)
     dfs_order: list[int] = field(default_factory=list)
     scale_baked_indices: list[int] = field(default_factory=list)
+    # Rest-pose-only non-uniform-scale closure. Chibi-Robo import uses this
+    # together with the current action's scale tracks so actions that never
+    # animate scale do not unnecessarily bake the whole skeleton.
+    rest_scale_baked_indices: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -89,3 +93,9 @@ class BRAction:
     material_tracks: list[BRMaterialTrack] = field(default_factory=list)
     loop: bool = False
     is_static: bool = False
+    # Per-bone bitmask of source HSD SRT channels. The importer may create
+    # extra constant Blender fcurves to reproduce a pose; this mask prevents
+    # those helper curves from becoming new DAT channels on round-trip.
+    source_channel_masks: dict[str, int] = field(default_factory=dict)
+    # Parsed HSD FObj/AObj payload retained for lossless untouched round-trip.
+    source_hsd_animation: dict | None = None

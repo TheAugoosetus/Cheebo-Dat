@@ -7,7 +7,7 @@ from shared.IR.enums import SkinType
 def _make_mesh(name, verts, faces, material=None, bone_idx=0, uvs=None,
                colors=None, normals=None, weights=None, shape_keys=None,
                is_hidden=False, cull_front=False, cull_back=False,
-               local_matrix=None):
+               local_matrix=None, source_normals=None):
     return IRMesh(
         name=name,
         vertices=list(verts),
@@ -15,6 +15,9 @@ def _make_mesh(name, verts, faces, material=None, bone_idx=0, uvs=None,
         uv_layers=list(uvs) if uvs else [],
         color_layers=list(colors) if colors else [],
         normals=list(normals) if normals is not None else None,
+        source_normals=(
+            list(source_normals) if source_normals is not None else None
+        ),
         material=material,
         bone_weights=weights,
         shape_keys=list(shape_keys) if shape_keys else None,
@@ -154,6 +157,34 @@ class TestMergeMeshes:
         merge_meshes([a, b])
         assert a.vertices == before_a_verts
         assert b.vertices == before_b_verts
+
+    def test_source_normal_presence_mismatch_stays_separate(self):
+        mat = object()
+        display = [(0.0, 0.0, 1.0)]
+        exact = [(31 / 64, -10 / 64, 54 / 64)]
+        a = _make_mesh(
+            "exact", [(0, 0, 0)], [], material=mat, normals=display,
+            source_normals=exact)
+        b = _make_mesh(
+            "edited", [(1, 0, 0)], [], material=mat, normals=display)
+        out = merge_meshes([a, b])
+        assert len(out) == 2
+
+    def test_source_normals_concatenate_when_both_pristine(self):
+        mat = object()
+        display = [(0.0, 0.0, 1.0)]
+        exact_a = [(31 / 64, -10 / 64, 54 / 64)]
+        exact_b = [(12 / 64, 40 / 64, 48 / 64)]
+        a = _make_mesh(
+            "a", [(0, 0, 0)], [], material=mat, normals=display,
+            source_normals=exact_a)
+        b = _make_mesh(
+            "b", [(1, 0, 0)], [], material=mat, normals=display,
+            source_normals=exact_b)
+        out = merge_meshes([a, b])
+        assert len(out) == 1
+        assert out[0].source_normals == exact_a + exact_b
+
 
     def test_hidden_flag_mismatch_stays_separate(self):
         mat = object()

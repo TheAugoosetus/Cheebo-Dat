@@ -10,15 +10,18 @@ implies must be the exact inverse of the blend matrix used to un-deform the
 vertex. Weight limiting and quantisation are the prepare script's job;
 compose only renormalises against floating-point drift.
 """
-from mathutils import Matrix, Vector
+from shared.helpers.math_shim import Matrix, Vector
 
 from exporter.phases.compose.helpers.meshes import (
     _build_envelope_map,
     _canonicalize_weights,
     _find_skeleton_bone,
     _undeform_vertices,
+    _undeform_normals,
+    _undeform_rigid_normals,
 )
 from shared.Constants.hsd import JOBJ_SKELETON, JOBJ_SKELETON_ROOT
+from importer.phases.describe.helpers.meshes import _world_transform_normals
 
 
 def _identity_4x4():
@@ -218,6 +221,68 @@ class TestUndeformRoundTrip:
         assert abs(redeformed[0][1] - world[0][1]) < 1e-4
         assert abs(redeformed[0][2] - world[0][2]) < 1e-4
 
+
+# ---------------------------------------------------------------------------
+# Envelope normal un-deform
+# ---------------------------------------------------------------------------
+
+class TestUndeformNormalRoundTrip:
+    def test_forward_inverse_transpose_then_export_reverse_returns_bind_normal(self):
+        # A non-uniformly scaled + rotated envelope catches the important
+        # distinction between position math and normal math.
+        world_matrix = [
+            [0.0, -1.0, 0.0, 0.0],
+            [2.0,  0.0, 0.0, 0.0],
+            [0.0,  0.0, 1.0, 0.0],
+            [0.0,  0.0, 0.0, 1.0],
+        ]
+        bone = _FakeBone("A", world_matrix, _identity_4x4())
+        bones = [bone]
+        bone_map = {"A": 0}
+        env_map = _build_envelope_map(
+            [(0, [("A", 1.0)])], bone_map)
+
+        bind_normal = Vector((1.0, 1.0, 0.0)).normalized()
+
+        # Mirror import describe: world_normal = inverse(M)^T * bind_normal.
+        normal_matrix = (
+            Matrix(world_matrix).to_3x3().inverted().transposed()
+        )
+        world_normal = (
+            normal_matrix.to_4x4() @ bind_normal
+        ).normalized()
+
+        restored = _undeform_normals(
+            [tuple(world_normal)],
+            [[0]],
+            env_map,
+            bones,
+            bone_map,
+            0,
+        )
+
+        for got, expected in zip(restored[0], bind_normal):
+            assert abs(got - expected) < 1e-6
+
+
+# ---------------------------------------------------------------------------
+# Rigid normal owner transform round-trip
+# ---------------------------------------------------------------------------
+
+class TestRigidNormalRoundTrip:
+    def test_owner_world_then_export_reverse_returns_local_normal(self):
+        owner_world = [
+            [0.0, -1.0, 0.0, 0.0],
+            [2.0,  0.0, 0.0, 0.0],
+            [0.0,  0.0, 1.0, 0.0],
+            [0.0,  0.0, 0.0, 1.0],
+        ]
+        local = Vector((1.0, 1.0, 0.0)).normalized()
+        world = _world_transform_normals([tuple(local)], owner_world)
+        restored = _undeform_rigid_normals(world, owner_world)
+
+        for got, expected in zip(restored[0], local):
+            assert abs(got - expected) < 1e-6
 
 # ---------------------------------------------------------------------------
 # _find_skeleton_bone must mirror importer's flag search — otherwise compose

@@ -9,6 +9,9 @@ BRLink keyed by socket identifier (see ``BRLink``). Plan
 "is this material LIT, what does each texture layer mean, what blend
 mode applies" interpretation lives entirely on the plan side.
 """
+import base64
+import binascii
+import hashlib
 import bpy
 
 try:
@@ -16,11 +19,13 @@ try:
         BRMaterial, BRNodeGraph, BRNode, BRLink, BRImage,
     )
     from .....shared.helpers.logger import StubLogger
+    from .....shared.helpers.blender_fingerprint import material_routing_fingerprint
 except (ImportError, SystemError):
     from shared.BR.materials import (
         BRMaterial, BRNodeGraph, BRNode, BRLink, BRImage,
     )
     from shared.helpers.logger import StubLogger
+    from shared.helpers.blender_fingerprint import material_routing_fingerprint
 
 
 # Node attributes the plan-side decoder reads — captured into BRNode.properties
@@ -34,6 +39,18 @@ _NODE_PROPERTY_KEYS = {
     'ShaderNodeAttribute': ('attribute_name',),
     'ShaderNodeUVMap': ('uv_map',),
 }
+
+
+def _read_float4_property(owner, key):
+    """Read a Blender custom property as a normalized 4-float tuple."""
+    value = owner.get(key)
+    if value is None:
+        return None
+    try:
+        result = tuple(float(component) for component in value)
+    except (TypeError, ValueError):
+        return None
+    return result if len(result) == 4 else None
 
 
 def describe_material(blender_mat, logger=StubLogger(),
@@ -65,6 +82,17 @@ def describe_material(blender_mat, logger=StubLogger(),
         use_backface_culling=blender_mat.use_backface_culling,
         blend_method=getattr(blender_mat, 'blend_method', None),
         dedup_key=(id(blender_mat),),
+        source_color_source=blender_mat.get("dat_hsd_color_source"),
+        source_alpha_source=blender_mat.get("dat_hsd_alpha_source"),
+        source_diffuse_color=_read_float4_property(
+            blender_mat, "dat_hsd_source_diffuse_color"),
+        source_no_depth_update=bool(
+            blender_mat.get("dat_hsd_no_zupdate", False)),
+        source_routing_pristine=(
+            isinstance(blender_mat.get("dat_hsd_source_routing_fingerprint"), str)
+            and blender_mat.get("dat_hsd_source_routing_fingerprint")
+                == material_routing_fingerprint(blender_mat)
+        ),
     )
 
     if cache is not None:
@@ -99,6 +127,8 @@ def _serialise_node(node, image_cache):
     # touch bpy output sockets.
     if bl_idname == 'ShaderNodeRGB':
         properties['color'] = tuple(node.outputs[0].default_value)
+    elif bl_idname == 'ShaderNodeValue':
+        properties['value'] = float(node.outputs[0].default_value)
 
     # Unlinked input-socket defaults, keyed by socket identifier (the
     # single BR socket convention — unique even when names collide, e.g.
@@ -162,6 +192,40 @@ def _serialise_image(bpy_image, cache):
         scaled = np.floor(flat.astype(np.float64) * 255.0 + 0.5)
         pixels = np.clip(scaled, 0, 255).astype(np.uint8).tobytes()
 
+    source_hash = bpy_image.get("dat_hsd_source_pixel_hash")
+    source_raw_image = None
+    source_raw_palette = None
+    source_format_id = None
+    source_palette_format_id = None
+    source_palette_entry_count = 0
+
+    # The custom source payload is valid only while the editable RGBA pixels
+    # still reproduce the import-time hash. Any pixel edit automatically drops
+    # to the normal GX encoder.
+    current_hash = hashlib.sha256(pixels).hexdigest()
+    if isinstance(source_hash, str) and source_hash == current_hash:
+        try:
+            raw_image = bpy_image.get("dat_hsd_source_image_b64")
+            if isinstance(raw_image, str) and raw_image:
+                source_raw_image = base64.b64decode(raw_image, validate=True)
+            raw_palette = bpy_image.get("dat_hsd_source_palette_b64")
+            if isinstance(raw_palette, str) and raw_palette:
+                source_raw_palette = base64.b64decode(raw_palette, validate=True)
+            value = bpy_image.get("dat_hsd_source_format_id")
+            if value is not None:
+                source_format_id = int(value)
+            value = bpy_image.get("dat_hsd_source_palette_format_id")
+            if value is not None:
+                source_palette_format_id = int(value)
+            source_palette_entry_count = int(
+                bpy_image.get("dat_hsd_source_palette_entry_count", 0) or 0)
+        except (ValueError, TypeError, binascii.Error):
+            source_raw_image = None
+            source_raw_palette = None
+            source_format_id = None
+            source_palette_format_id = None
+            source_palette_entry_count = 0
+
     br_image = BRImage(
         name=bpy_image.name,
         width=width,
@@ -170,6 +234,12 @@ def _serialise_image(bpy_image, cache):
         cache_key=(key,),
         gx_format_override=getattr(bpy_image, 'dat_gx_format', 'AUTO') or 'AUTO',
         palette_format_override=getattr(bpy_image, 'dat_palette_format', 'AUTO') or 'AUTO',
+        source_raw_image_data=source_raw_image,
+        source_raw_palette_data=source_raw_palette,
+        source_format_id=source_format_id,
+        source_palette_format_id=source_palette_format_id,
+        source_palette_entry_count=source_palette_entry_count,
+        source_pixel_hash=(source_hash if source_raw_image is not None else None),
     )
     cache[key] = br_image
     return br_image

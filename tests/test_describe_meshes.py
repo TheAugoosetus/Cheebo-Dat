@@ -7,6 +7,7 @@ from importer.phases.describe.helpers.meshes import (
     _walk_joints, _walk_mesh_chain, _describe_pobj,
     _resolve_material, _validated_face_lists, _collect_attribute_layers,
     _fabricate_missing_color_layers, _world_transform_vertices,
+    _world_transform_normals,
 )
 from shared.IR.geometry import IRUVLayer, IRColorLayer
 from shared.Constants.gx import GX_VA_POS
@@ -389,6 +390,32 @@ class TestWorldTransformVertices:
         assert all(abs(a - b) < 1e-6 for a, b in zip(out[1], (11.0, 20.0, 30.0)))
 
 
+class TestWorldTransformNormals:
+    def test_nonuniform_scale_uses_inverse_transpose(self):
+        # Local normal (1,1,0), owner scales X by 2. Correct world normal is
+        # proportional to (0.5,1,0), not (2,1,0).
+        m = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        out = _world_transform_normals([(1.0, 1.0, 0.0)], m)
+        assert abs(out[0][0] - 0.4472135955) < 1e-6
+        assert abs(out[0][1] - 0.8944271910) < 1e-6
+        assert abs(out[0][2]) < 1e-6
+
+    def test_translation_does_not_change_normal(self):
+        m = [
+            [1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 20.0],
+            [0.0, 0.0, 1.0, 30.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        out = _world_transform_normals([(0.0, 1.0, 0.0)], m)
+        assert out == [(0.0, 1.0, 0.0)]
+
+
 class TestCollectAttributeLayers:
     def test_extracts_uv_color_normal(self):
         from shared.Constants.gx import GX_VA_TEX0, GX_VA_NRM, GX_VA_CLR0
@@ -414,8 +441,10 @@ class TestCollectAttributeLayers:
             face_lists=[[[0, 1, 2]]] * 4,
         ))
         face_lists_copy = [list(fl) for fl in pobj.face_lists]
-        uvs, colors, normals = _collect_attribute_layers(pobj, face_lists_copy, [[0, 1, 2]])
+        uvs, colors, normals, source_normals = _collect_attribute_layers(
+            pobj, face_lists_copy, [[0, 1, 2]])
         assert len(uvs) == 1 and uvs[0].name == 'uvtex_0'
         assert normals is not None and len(normals) == 3
+        assert source_normals == [(0.0, 0.0, 1.0)] * 3
         names = [c.name for c in colors]
         assert 'color_0' in names and 'alpha_0' in names

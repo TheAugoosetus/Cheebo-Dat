@@ -72,10 +72,33 @@ def plan_material(br_material, logger=StubLogger(), image_cache=None,
 
     lighting = _classify_lighting(principled, emission)
 
-    diffuse_color = _extract_rgb_node_color(view, 'diffuse') or (0.7, 0.7, 0.7, 1.0)
-    if principled is not None and diffuse_color == (0.7, 0.7, 0.7, 1.0):
-        base_color = principled.input_defaults.get('Base Color', (0.0, 0.0, 0.0, 1.0))
-        diffuse_color = _linear_to_srgb_rgba(base_color)
+    routing_pristine = bool(
+        getattr(br_material, 'source_routing_pristine', False))
+    source_color_source = (
+        getattr(br_material, 'source_color_source', None)
+        if routing_pristine else None
+    )
+    source_diffuse_color = (
+        getattr(br_material, 'source_diffuse_color', None)
+        if routing_pristine else None
+    )
+
+    # VERTEX-only HSD routing does not use Material.diffuse for rendering,
+    # so the importer intentionally has no editable Blender color carrying
+    # that value (or a neutral white helper in the lit case). Preserve the
+    # original field while the imported routing graph remains pristine.
+    if (source_color_source == ColorSource.VERTEX.value
+            and source_diffuse_color is not None):
+        diffuse_color = tuple(source_diffuse_color)
+    else:
+        diffuse_color = _extract_rgb_node_color(view, 'diffuse')
+        if diffuse_color is None:
+            if lighting == LightingModel.LIT and principled is not None:
+                base_color = principled.input_defaults.get(
+                    'Base Color', (0.7, 0.7, 0.7, 1.0))
+                diffuse_color = _linear_to_srgb_rgba(base_color)
+            else:
+                diffuse_color = (0.7, 0.7, 0.7, 1.0)
 
     ambient_color = _extract_ambient(view)
 
@@ -87,7 +110,17 @@ def plan_material(br_material, logger=StubLogger(), image_cache=None,
 
     shininess, enable_specular = _extract_specular_settings(principled)
 
-    color_source, alpha_source = _detect_color_sources(view)
+    color_source, alpha_source = _detect_color_sources(
+        view,
+        source_color_source=(
+            getattr(br_material, 'source_color_source', None)
+            if routing_pristine else None
+        ),
+        source_alpha_source=(
+            getattr(br_material, 'source_alpha_source', None)
+            if routing_pristine else None
+        ),
+    )
     texture_layers = _extract_texture_layers(
         view, logger, image_cache, uv_layer_names,
     )
@@ -105,6 +138,8 @@ def plan_material(br_material, logger=StubLogger(), image_cache=None,
         lighting=lighting,
         enable_specular=enable_specular,
         is_translucent=is_translucent,
+        no_depth_update=bool(
+            getattr(br_material, 'source_no_depth_update', False)),
         texture_layers=texture_layers,
     )
 
@@ -304,29 +339,87 @@ def _linear_to_srgb_rgba(color):
     )
 
 
-def _detect_color_sources(view):
-    """Detect whether colours come from material, vertex layers, or
-    both. Driven by the presence of ``ShaderNodeAttribute`` nodes
-    pointing at the importer's ``color_0`` / ``alpha_0`` attributes."""
-    has_vertex_color = False
-    has_vertex_alpha = False
-    for n in view.find_nodes('ShaderNodeAttribute'):
-        attr = n.properties.get('attribute_name', '')
-        if attr == 'color_0':
-            has_vertex_color = True
-        elif attr == 'alpha_0':
-            has_vertex_alpha = True
+def _detect_color_sources(view, source_color_source=None,
+                          source_alpha_source=None):
+    """Recover HSD material-vs-vertex routing from the Blender graph.
 
-    rgb_nodes = view.find_nodes('ShaderNodeRGB')
-    if has_vertex_color:
-        color_source = ColorSource.BOTH if rgb_nodes else ColorSource.VERTEX
-    else:
+    Imported HSD materials carry their original routing because Blender's
+    editable graph is not always semantically unique. In particular, a lit
+    VERTEX-only diffuse source needs a white DiffuseColor helper in Blender;
+    a naive node-count heuristic mistakes that helper for HSD BOTH.
+
+    The source hint is used only while its characteristic vertex Attribute
+    node remains connected. For VERTEX-only routing, the importer's material
+    helper must also remain neutral (white RGB / alpha 1). Editing that helper
+    automatically falls back to semantic graph inference.
+    """
+    color_attr_nodes = [
+        n for n in view.find_nodes('ShaderNodeAttribute')
+        if n.properties.get('attribute_name', '') == 'color_0'
+        and view.outgoing_from(n.name)
+    ]
+    alpha_attr_nodes = [
+        n for n in view.find_nodes('ShaderNodeAttribute')
+        if n.properties.get('attribute_name', '') == 'alpha_0'
+        and view.outgoing_from(n.name)
+    ]
+    has_vertex_color = bool(color_attr_nodes)
+    has_vertex_alpha = bool(alpha_attr_nodes)
+
+    diffuse_helper = view.nodes_by_name.get('DiffuseColor')
+    alpha_helper = view.nodes_by_name.get('AlphaValue')
+
+    def _source_enum(raw):
+        try:
+            return ColorSource(raw) if raw is not None else None
+        except (ValueError, TypeError):
+            return None
+
+    def _white_diffuse_helper():
+        if diffuse_helper is None:
+            return True
+        color = diffuse_helper.properties.get('color')
+        if color is None or len(color) < 3:
+            return False
+        return all(abs(float(color[i]) - 1.0) <= 1e-6 for i in range(3))
+
+    def _unit_alpha_helper():
+        if alpha_helper is None:
+            return True
+        value = alpha_helper.properties.get('value')
+        return value is not None and abs(float(value) - 1.0) <= 1e-6
+
+    source_color = _source_enum(source_color_source)
+    if source_color == ColorSource.MATERIAL and not has_vertex_color:
         color_source = ColorSource.MATERIAL
-
-    if has_vertex_alpha:
-        alpha_source = ColorSource.BOTH if has_vertex_color else ColorSource.VERTEX
+    elif source_color == ColorSource.VERTEX and has_vertex_color and _white_diffuse_helper():
+        color_source = ColorSource.VERTEX
+    elif source_color == ColorSource.BOTH and has_vertex_color:
+        color_source = ColorSource.BOTH
     else:
+        has_material_color = diffuse_helper is not None or bool(
+            view.find_nodes('ShaderNodeRGB'))
+        if has_vertex_color:
+            color_source = (
+                ColorSource.BOTH if has_material_color else ColorSource.VERTEX)
+        else:
+            color_source = ColorSource.MATERIAL
+
+    source_alpha = _source_enum(source_alpha_source)
+    if source_alpha == ColorSource.MATERIAL and not has_vertex_alpha:
         alpha_source = ColorSource.MATERIAL
+    elif source_alpha == ColorSource.VERTEX and has_vertex_alpha and _unit_alpha_helper():
+        alpha_source = ColorSource.VERTEX
+    elif source_alpha == ColorSource.BOTH and has_vertex_alpha:
+        alpha_source = ColorSource.BOTH
+    else:
+        has_material_alpha = alpha_helper is not None
+        if has_vertex_alpha:
+            alpha_source = (
+                ColorSource.BOTH if has_material_alpha else ColorSource.VERTEX)
+        else:
+            alpha_source = ColorSource.MATERIAL
+
     return color_source, alpha_source
 
 
@@ -566,31 +659,20 @@ def _describe_texture_node(view, tex_node, layer_index, image_cache,
         scale = tuple(mapping_node.input_defaults.get('Scale', (1.0, 1.0, 1.0)))[:3]
         translation = tuple(mapping_node.input_defaults.get('Location', (0.0, 0.0, 0.0)))[:3]
 
-    repeat_s = 1
-    repeat_t = 1
-    vec_link = view.link_into(tex_node.name, 'Vector')
-    if vec_link is not None:
-        upstream_node = view.nodes_by_name.get(vec_link.from_node)
-        if (upstream_node is not None
-                and upstream_node.node_type == 'ShaderNodeVectorMath'
-                and upstream_node.properties.get('operation') == 'MULTIPLY'):
-            scale_input = upstream_node.input_defaults.get('Vector_001')
-            if scale_input is None:
-                # Blender exposes the second Vector socket either as the
-                # name 'Vector' (duplicate) or as 'Vector_001' depending
-                # on version. Walk the input_defaults for the second hit.
-                second = None
-                count = 0
-                for k, v in upstream_node.input_defaults.items():
-                    if k.startswith('Vector'):
-                        count += 1
-                        if count == 2:
-                            second = v
-                            break
-                scale_input = second
-            if scale_input is not None and hasattr(scale_input, '__len__') and len(scale_input) >= 2:
-                repeat_s = max(1, int(round(scale_input[0])))
-                repeat_t = max(1, int(round(scale_input[1])))
+        if coord_type == CoordType.REFLECTION:
+            # Import intentionally subtracts pi/2 on X so HSD reflection
+            # coordinates line up with Blender's Reflection vector. Undo that
+            # display-space adjustment when reconstructing the game TObj.
+            #
+            # Without this inverse, stock sample.dat rotation (0,0,0) became
+            # (-pi/2,0,0) in icon_sample.dat after the old round trip.
+            rotation = (
+                rotation[0] + math.pi / 2,
+                rotation[1],
+                rotation[2],
+            )
+
+    repeat_s, repeat_t = _detect_repeat_counts(view, tex_node, mapping_node)
 
     wrap_s, wrap_t = _detect_per_axis_wrap(view, tex_node)
     if wrap_s is None or wrap_t is None:
@@ -636,6 +718,51 @@ def _describe_texture_node(view, tex_node, layer_index, image_cache,
         blend_factor=blend_factor,
         lightmap_channel=lightmap_channel,
         is_bump=is_bump,
+    )
+
+
+def _detect_repeat_counts(view, tex_node, mapping_node=None):
+    """Recover the importer's UV repeat multiplier.
+
+    The importer wires repeat as UV/Reflection -> VectorMath(MULTIPLY) ->
+    Mapping -> texture. The previous exporter only inspected the texture's
+    immediate Vector input, which is usually the Mapping node, so stock
+    repeat_s=3 in sample.dat silently became 1 after round-trip.
+    """
+    candidate = None
+
+    if mapping_node is not None:
+        link = view.link_into(mapping_node.name, 'Vector')
+        if link is not None:
+            candidate = view.nodes_by_name.get(link.from_node)
+
+    if candidate is None:
+        link = view.link_into(tex_node.name, 'Vector')
+        if link is not None:
+            candidate = view.nodes_by_name.get(link.from_node)
+
+    if (candidate is None
+            or candidate.node_type != 'ShaderNodeVectorMath'
+            or candidate.properties.get('operation') != 'MULTIPLY'):
+        return 1, 1
+
+    scale_input = candidate.input_defaults.get('Vector_001')
+    if scale_input is None:
+        vectors = [
+            value for key, value in candidate.input_defaults.items()
+            if str(key).startswith('Vector')
+        ]
+        if len(vectors) >= 2:
+            scale_input = vectors[1]
+
+    if (scale_input is None
+            or not hasattr(scale_input, '__len__')
+            or len(scale_input) < 2):
+        return 1, 1
+
+    return (
+        max(1, int(round(scale_input[0]))),
+        max(1, int(round(scale_input[1]))),
     )
 
 
@@ -782,6 +909,14 @@ def _br_image_to_ir(br_image, cache):
         palette_id=0,
         gx_format_override=gx_format,
         palette_format_override=palette_format,
+        source_raw_image_data=getattr(br_image, "source_raw_image_data", None),
+        source_raw_palette_data=getattr(br_image, "source_raw_palette_data", None),
+        source_format_id=getattr(br_image, "source_format_id", None),
+        source_palette_format_id=getattr(
+            br_image, "source_palette_format_id", None),
+        source_palette_entry_count=getattr(
+            br_image, "source_palette_entry_count", 0),
+        source_pixel_hash=getattr(br_image, "source_pixel_hash", None),
     )
     cache[key] = ir_image
     return ir_image
